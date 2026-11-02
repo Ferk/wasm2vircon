@@ -1,0 +1,2 @@
+[alias]
+v32 = "run --manifest-path xtask/Cargo.toml --"

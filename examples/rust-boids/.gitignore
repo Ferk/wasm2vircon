@@ -14,8 +14,7 @@ Makefile
 *.wasm
 *.o
 
-/.cargo
 /target/
 /cargo-target/
-/xtask/
+/xtask/target/
 

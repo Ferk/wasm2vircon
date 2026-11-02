@@ -14,7 +14,7 @@ compares the language tours with v32sim.
 
 ## Requirements
 
-- a Rust toolchain with Cargo;
+- a Rust toolchain with Cargo (Rust 1.85 or later for the 2024 edition);
 - Rust's `wasm32-unknown-unknown` target:
 
   ```sh
@@ -44,6 +44,7 @@ the small `xtask` build driver, which compiles the Wasm input and runs
 To build only the Wasm input, use `cargo v32 --wasm-only`. Set
 `WASM2VIRCON_EXECUTABLE` to select a particular translator and
 `CARGO_TARGET_DIR` to choose a different output directory. Both the Wasm and
-ROM artifacts follow that target directory. The project name, Wasm filename,
+ROM artifacts follow that target directory. `ASSEMBLE_EXECUTABLE` and
+`PACKROM_EXECUTABLE` can likewise override the Vircon tools. The project name, Wasm filename,
 and entry export are constants near the top of `xtask/src/main.rs` when
 adapting the build for another cartridge.
