@@ -1,0 +1,8 @@
+watch GPU_DrawingPointY == 701
+continue
+print/d GPU_DrawingPointX
+print/d GPU_DrawingPointY
+watch GPU_DrawingPointX == 99
+continue
+# A correct trap halts before another checkpoint or the post-loop marker.
+quit 1

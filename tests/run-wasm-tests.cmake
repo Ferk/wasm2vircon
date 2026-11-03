@@ -132,6 +132,8 @@ foreach(case_dir IN LISTS case_directories)
   set(case_wasm_as_options "")
   set(case_skip_input_optimization "false")
   set(case_cli_only "false")
+  set(case_sim_commands "")
+  set(case_sim_expectations "")
   read_case_metadata("${case_dir}/testcases" case)
 
   if(case_source STREQUAL "")
@@ -182,6 +184,28 @@ foreach(case_dir IN LISTS case_directories)
     endif()
     if(NOT case_forbidden_expectations STREQUAL "")
       reject_fragments("${case_name}" "${case_dir}/${case_forbidden_expectations}" "${asm_file}" "assembly")
+    endif()
+    if(TEST_MODE STREQUAL "simulator")
+      if(NOT V32SIM OR NOT V32SIM_BIOS OR NOT PACKROM OR
+         case_sim_commands STREQUAL "" OR case_sim_expectations STREQUAL "")
+        message(FATAL_ERROR "${case_name}: simulator mode requires V32SIM, V32SIM_BIOS, PACKROM and simulator metadata")
+      endif()
+      set(rom_xml "${case_output}/${program_name}.xml")
+      set(rom_file "${case_output}/${program_name}.v32")
+      file(WRITE "${rom_xml}" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rom-definition version=\"1.0\"><rom type=\"cartridge\" title=\"Wasm Test\" version=\"1.0\"/><binary path=\"${program_name}.vbin\"/><textures/><sounds/></rom-definition>\n")
+      run_checked("${case_name}: packrom" "${PACKROM}" -o "${rom_file}" "${rom_xml}")
+      execute_process(
+        COMMAND "${V32SIM}" --batch --no-debug --errorcheck --exit-status --fast
+          --fixed-clock --seed=1 --max-frames=120 --biosfile "${V32SIM_BIOS}"
+          --entry-point 0x10000004 "${rom_file}"
+        INPUT_FILE "${case_dir}/${case_sim_commands}"
+        RESULT_VARIABLE sim_result OUTPUT_VARIABLE sim_output ERROR_VARIABLE sim_error)
+      file(WRITE "${case_output}/simulator.out" "${sim_output}${sim_error}")
+      if(NOT sim_result EQUAL 0)
+        message(FATAL_ERROR "${case_name}: v32sim failed (${sim_result}):\n${sim_output}${sim_error}")
+      endif()
+      require_fragments("${case_name}" "${case_dir}/${case_sim_expectations}"
+        "${case_output}/simulator.out" "simulator output")
     endif()
   elseif(case_outcome STREQUAL "reject")
     execute_process(

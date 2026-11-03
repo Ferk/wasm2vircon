@@ -76,6 +76,13 @@ typedef enum LoopTripKind {
   LOOP_TRIP_INCREMENT_TO_LIMIT,
   LOOP_TRIP_COUNTDOWN
 } LoopTripKind;
+/* An index-scaled byte address. UINT32_MAX denotes a constant-only origin.
+ * At most one tee is accepted so its Wasm assignment can be preserved exactly. */
+typedef struct ScaledPointer {
+  bool valid, has_tee;
+  uint32_t index_local, base_local, scale, offset;
+  uint32_t tee_local, tee_offset;
+} ScaledPointer;
 /* One guarded affine loop. The fast copy may omit checks only for
  * byte ranges covered by [minimum_offset, maximum_end). */
 typedef struct LoopFastPath {
@@ -94,6 +101,8 @@ typedef struct LoopFastPath {
   LoopTripKind trip_kind;
   LoopBoundKind bound_kind;
   uint32_t bound_value;
+  bool scaled_index;
+  uint32_t scaled_base_local;
   /* The version guard has already loaded this stable memory bound into R10.
    * The checked fallback may reuse it only when all loop calls are audited as
    * linear-memory preserving and no Wasm store can alias the bound. */
@@ -149,6 +158,8 @@ typedef struct Context {
   /* R13 is a native word pointer for a proven-aligned affine Wasm pointer;
    * R10 retains a stable increment-loop limit loaded by the version guard. */
   bool fast_word_pointer_active;
+  bool fast_scaled_index_active;
+  uint32_t fast_scaled_index_local, fast_scaled_base_local, fast_scaled_scale;
   uint32_t fast_word_pointer_base_local;
   uint32_t fast_word_pointer_stride;
   bool fast_invariant_base_active;
@@ -521,6 +532,8 @@ static void assign_local_address_identity(Context *context, uint32_t local, cons
       context->local_address_bases[index] = (uint32_t)index;
       context->local_address_offsets[index] = 0;
     }
+  context->local_address_bases[local] = local;
+  context->local_address_offsets[local] = 0;
   if (value->has_address_identity && value->address_base_local != local) {
     context->local_address_bases[local] = value->address_base_local;
     context->local_address_offsets[local] = value->address_offset;
@@ -963,6 +976,99 @@ static bool parse_fast_invariant_pointer(const Context *context, const WasmExpr 
   return true;
 }
 
+/* Matches base + index * scale + constant without evaluating the expression.
+ * Scanner aliases are local facts, not assumptions about values entering a
+ * loop. During lowering, only aliases actually established on the current
+ * straight-line path carry the reserved scaled-pointer address identity. */
+static bool parse_scaled_pointer(const Context *context, const WasmExpr *expression,
+                                 uint32_t index_local, const ScaledPointer *aliases,
+                                 ScaledPointer *pointer) {
+  const WasmExpr *left, *right;
+  ScaledPointer child = {0};
+  uint64_t amount;
+  if (expression->kind == WASM_EXPR_LOCAL_GET) {
+    if (expression->index >= context->local_alignment_count)
+      return false;
+    if (aliases != NULL && aliases[expression->index].valid) {
+      *pointer = aliases[expression->index];
+      pointer->has_tee = false;
+      return true;
+    }
+    if (aliases == NULL && context->fast_scaled_index_active &&
+        context->local_address_bases[expression->index] == UINT32_MAX) {
+      *pointer = (ScaledPointer){.valid = true, .index_local = index_local,
+          .base_local = context->fast_scaled_base_local, .scale = context->fast_scaled_scale,
+          .offset = context->local_address_offsets[expression->index]};
+      return true;
+    }
+    if (expression->index != index_local)
+      return false;
+    *pointer = (ScaledPointer){.valid = true, .index_local = index_local,
+                               .base_local = UINT32_MAX, .scale = 1};
+    return true;
+  }
+  if (expression->kind == WASM_EXPR_LOCAL_SET && expression->is_tee &&
+      expression->child_count == 1 &&
+      parse_scaled_pointer(context, expression->children[0], index_local, aliases, &child) &&
+      !child.has_tee) {
+    *pointer = child;
+    pointer->has_tee = true;
+    pointer->tee_local = expression->index;
+    pointer->tee_offset = child.offset;
+    return true;
+  }
+  if (expression->kind != WASM_EXPR_BINARY || expression->child_count != 2)
+    return false;
+  left = expression->children[0];
+  right = expression->children[1];
+  if (expression->binary_op == WASM_BINARY_ADD) {
+    if (left->kind == WASM_EXPR_I32_CONST) {
+      const WasmExpr *swap = left;
+      left = right;
+      right = swap;
+    }
+    if (right->kind == WASM_EXPR_I32_CONST && right->i32_value >= 0 &&
+        parse_scaled_pointer(context, left, index_local, aliases, &child)) {
+      amount = (uint64_t)child.offset + (uint32_t)right->i32_value;
+      if (amount > UINT32_MAX)
+        return false;
+      *pointer = child;
+      pointer->offset = (uint32_t)amount;
+      return true;
+    }
+    for (unsigned side = 0; side < 2; ++side) {
+      const WasmExpr *base = expression->children[side];
+      if (base->kind == WASM_EXPR_LOCAL_GET && base->index != index_local &&
+          parse_scaled_pointer(context, expression->children[1 - side], index_local, aliases, &child) &&
+          child.base_local == UINT32_MAX && !child.has_tee) {
+        *pointer = child;
+        pointer->base_local = base->index;
+        return true;
+      }
+    }
+    return false;
+  }
+  if (expression->binary_op != WASM_BINARY_MUL && expression->binary_op != WASM_BINARY_SHL)
+    return false;
+  if (expression->binary_op == WASM_BINARY_MUL && left->kind == WASM_EXPR_I32_CONST) {
+    const WasmExpr *swap = left;
+    left = right;
+    right = swap;
+  }
+  if (right->kind != WASM_EXPR_I32_CONST ||
+      !parse_scaled_pointer(context, left, index_local, aliases, &child) ||
+      child.base_local != UINT32_MAX || child.offset != 0 || child.has_tee)
+    return false;
+  amount = expression->binary_op == WASM_BINARY_SHL
+      ? UINT64_C(1) << ((uint32_t)right->i32_value & 31u) : (uint32_t)right->i32_value;
+  amount *= child.scale;
+  if (amount == 0 || amount > INT32_MAX)
+    return false;
+  *pointer = child;
+  pointer->scale = (uint32_t)amount;
+  return true;
+}
+
 /* Returns whether adding the static memarg offset always yields a word-aligned
  * Wasm byte address. A versioned fast loop may establish the same fact with a
  * runtime guard for a dynamic pointer. The align immediate remains only an
@@ -974,6 +1080,13 @@ static bool word_access_is_proven_aligned(const Context *context, const WasmExpr
 
   if (pointer->guaranteed_alignment >= 4 && (offset & 3u) == 0)
     return true;
+  if (context->fast_scaled_index_active) {
+    ScaledPointer scaled = {0};
+    if (parse_scaled_pointer(context, pointer, context->fast_scaled_index_local, NULL, &scaled) &&
+        scaled.scale == context->fast_scaled_scale &&
+        scaled.base_local == context->fast_scaled_base_local)
+      return ((scaled.offset + offset) & 3u) == 0;
+  }
   if (context->fast_invariant_base_active && context->fast_word_pointer_active) {
     FastInvariantPointer invariant = {0};
     if (parse_fast_invariant_pointer(context, pointer, &invariant))
@@ -1017,6 +1130,10 @@ typedef struct LoopAccessGroup {
   uint32_t base_local, minimum_offset, maximum_end, access_count;
   bool all_word_aligned;
 } LoopAccessGroup;
+typedef struct ScaledAccessGroup {
+  uint32_t base_local, scale, minimum_offset, maximum_end, access_count;
+  bool all_word_aligned;
+} ScaledAccessGroup;
 
 /* One pointer alias derived from a stable linear-memory word plus an induction
  * local. Offsets are signed because optimized frontend output commonly forms
@@ -1044,15 +1161,21 @@ typedef struct LoopScan {
   uint32_t *strides;
   bool *stride_assignments;
   InvariantPointerAlias *invariant_aliases;
+  ScaledPointer *scaled_aliases;
   size_t local_count;
   LoopAccessGroup groups[LOOP_ACCESS_GROUP_LIMIT];
   size_t group_count;
   InvariantAccessGroup invariant_group;
+  ScaledAccessGroup scaled_groups[LOOP_ACCESS_GROUP_LIMIT];
+  size_t scaled_group_count;
   bool rejected;
   bool has_store;
   bool has_linear_memory_clobbering_import;
   bool has_backedge;
   const WasmExpr *unconditional_backedge;
+  const WasmExpr *conditional_backedge;
+  const WasmExpr *scaled_index_update;
+  const WasmExpr *top_tested_body;
   bool register_promotion_safe;
   uint32_t counter_local;
   LoopTripKind trip_kind;
@@ -1249,6 +1372,68 @@ static bool loop_body_defines_label(const WasmExpr *expression, const char *name
   return false;
 }
 
+/* AssemblyScript commonly emits a zero-trip top test and an unconditional
+ * latch. Require the increment immediately before that latch: no access may
+ * observe a native pointer advanced ahead of the corresponding Wasm index. */
+static bool parse_top_tested_backedge(LoopScan *scan, const WasmExpr *body) {
+  const WasmExpr *condition, *then_body, *update, *backedge;
+  uint32_t stride;
+  while (body->kind == WASM_EXPR_BLOCK && body->child_count == 1)
+    body = body->children[0];
+  if (body->kind != WASM_EXPR_IF || body->child_count != 2)
+    return false;
+  condition = body->children[0];
+  then_body = body->children[1];
+  if (condition->kind != WASM_EXPR_BINARY || condition->binary_op != WASM_BINARY_LT_S ||
+      condition->child_count != 2 || condition->children[0]->kind != WASM_EXPR_LOCAL_GET ||
+      then_body->kind != WASM_EXPR_BLOCK || then_body->child_count < 2)
+    return false;
+  update = then_body->children[then_body->child_count - 2];
+  backedge = then_body->children[then_body->child_count - 1];
+  if (update->kind != WASM_EXPR_LOCAL_SET || update->is_tee || update->child_count != 1 ||
+      update->index != condition->children[0]->index ||
+      !syntactic_positive_local_stride(update->children[0], update->index, &stride) || stride != 1 ||
+      backedge->kind != WASM_EXPR_BR || backedge->child_count != 0 || backedge->name == NULL ||
+      strcmp(backedge->name, scan->loop_name) != 0 ||
+      !parse_loop_bound(scan->context, condition->children[1], &scan->bound_kind, &scan->bound_value))
+    return false;
+  scan->unconditional_backedge = backedge;
+  scan->top_tested_body = then_body;
+  scan->scaled_index_update = update;
+  scan->has_backedge = true;
+  scan->counter_local = update->index;
+  scan->trip_kind = LOOP_TRIP_INCREMENT_TO_LIMIT;
+  scan->register_promotion_safe = false;
+  return true;
+}
+
+/* Discover the canonical conditional latch before scanning its accesses so
+ * scaled addresses can be related to the induction variable in either form. */
+static void parse_trailing_counted_backedge(LoopScan *scan, const WasmExpr *body) {
+  const WasmExpr *branch = body;
+  while (branch->kind == WASM_EXPR_BLOCK && branch->child_count != 0)
+    branch = branch->children[branch->child_count - 1];
+  if (parse_counted_backedge(scan, branch, &scan->counter_local, &scan->trip_kind,
+                              &scan->bound_kind, &scan->bound_value)) {
+    scan->has_backedge = true;
+    scan->conditional_backedge = branch;
+    if (scan->trip_kind == LOOP_TRIP_INCREMENT_TO_LIMIT)
+      scan->scaled_index_update = branch->children[branch->child_count - 1]->children[0];
+  }
+}
+
+/* For a newly recognized top-tested loop, a striding pointer must advance
+ * after its accesses, immediately before the counter increment and latch. */
+static bool top_pointer_update_is_last(const LoopScan *scan, uint32_t local) {
+  const WasmExpr *body = scan->top_tested_body;
+  if (body == NULL)
+    return true;
+  if (body->child_count < 3)
+    return false;
+  const WasmExpr *update = body->children[body->child_count - 3];
+  return update->kind == WASM_EXPR_LOCAL_SET && !update->is_tee && update->index == local;
+}
+
 /* Accepts an exit-on-zero countdown followed immediately by an unconditional
  * backedge. The exit must leave the loop, and the counter must be decremented
  * exactly once per iteration. Other exits may only shorten the trip. */
@@ -1414,6 +1599,43 @@ static void record_invariant_loop_access(LoopScan *scan, const WasmExpr *express
   ++group->access_count;
 }
 
+/* Records only aliases available on this straight-line path. Field offsets
+ * are kept in bytes until the version guard proves their complete span. */
+static void record_scaled_loop_access(LoopScan *scan, const WasmExpr *expression) {
+  ScaledPointer pointer = {0};
+  ScaledAccessGroup *group = NULL;
+  uint64_t start, end;
+  if (!scan->has_backedge || scan->trip_kind != LOOP_TRIP_INCREMENT_TO_LIMIT ||
+      scan->scaled_index_update == NULL || expression->child_count == 0 ||
+      !parse_scaled_pointer(scan->context, expression->children[0], scan->counter_local,
+                            scan->scaled_aliases, &pointer))
+    return;
+  start = (uint64_t)pointer.offset + expression->offset;
+  end = start + expression->bytes;
+  if (end > UINT32_MAX)
+    return;
+  for (size_t i = 0; i < scan->scaled_group_count; ++i)
+    if (scan->scaled_groups[i].base_local == pointer.base_local &&
+        scan->scaled_groups[i].scale == pointer.scale) {
+      group = &scan->scaled_groups[i];
+      break;
+    }
+  if (group == NULL) {
+    if (scan->scaled_group_count == LOOP_ACCESS_GROUP_LIMIT)
+      return;
+    group = &scan->scaled_groups[scan->scaled_group_count++];
+    *group = (ScaledAccessGroup){.base_local = pointer.base_local, .scale = pointer.scale,
+        .minimum_offset = (uint32_t)start, .maximum_end = (uint32_t)end, .all_word_aligned = true};
+  }
+  if (start < group->minimum_offset)
+    group->minimum_offset = (uint32_t)start;
+  if (end > group->maximum_end)
+    group->maximum_end = (uint32_t)end;
+  if (expression->bytes != 4 || (start & 3u) != 0)
+    group->all_word_aligned = false;
+  ++group->access_count;
+}
+
 /* Adds one direct affine load/store to a bounded set of candidate base locals. */
 static void record_loop_access(LoopScan *scan, const WasmExpr *expression) {
   uint32_t local, pointer_offset;
@@ -1422,6 +1644,7 @@ static void record_loop_access(LoopScan *scan, const WasmExpr *expression) {
   LoopAccessGroup *group = NULL;
 
   record_invariant_loop_access(scan, expression);
+  record_scaled_loop_access(scan, expression);
   if (expression->child_count == 0)
     return;
   if (!syntactic_affine_local(expression->children[0], &local, &pointer_offset)) {
@@ -1531,7 +1754,7 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
     LoopTripKind trip_kind;
     LoopBoundKind bound_kind;
     uint32_t bound_value;
-    if (scan->has_backedge ||
+    if ((scan->has_backedge && scan->conditional_backedge != expression) ||
         !parse_counted_backedge(scan, expression, &counter, &trip_kind, &bound_kind, &bound_value)) {
       scan->rejected = true;
       return;
@@ -1541,9 +1764,38 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
     scan->trip_kind = trip_kind;
     scan->bound_kind = bound_kind;
     scan->bound_value = bound_value;
+    scan->conditional_backedge = expression;
+  }
+  if (expression->kind == WASM_EXPR_IF) {
+    ScaledPointer *entry_aliases = malloc((scan->local_count == 0 ? 1 : scan->local_count) *
+                                          sizeof(*entry_aliases));
+    if (entry_aliases == NULL) {
+      scan->rejected = true;
+      return;
+    }
+    scan_versionable_loop(scan, expression->children[0]);
+    memcpy(entry_aliases, scan->scaled_aliases, scan->local_count * sizeof(*entry_aliases));
+    for (index = 1; index < expression->child_count; ++index) {
+      memcpy(scan->scaled_aliases, entry_aliases, scan->local_count * sizeof(*entry_aliases));
+      scan_versionable_loop(scan, expression->children[index]);
+    }
+    /* This matches emit_label's conservative invalidation at control joins. */
+    memset(scan->scaled_aliases, 0, scan->local_count * sizeof(*entry_aliases));
+    free(entry_aliases);
+    return;
   }
   for (index = 0; index < expression->child_count; ++index)
     scan_versionable_loop(scan, expression->children[index]);
+  if (expression->kind == WASM_EXPR_LOCAL_SET && expression->index < scan->local_count) {
+    ScaledPointer pointer = {0};
+    if (scan->has_backedge && expression->child_count == 1 &&
+        parse_scaled_pointer(scan->context, expression->children[0], scan->counter_local,
+                              scan->scaled_aliases, &pointer)) {
+      pointer.has_tee = false;
+      scan->scaled_aliases[expression->index] = pointer;
+    } else
+      scan->scaled_aliases[expression->index].valid = false;
+  }
 }
 
 /* Returns whether one table target has the exact signature declared by an
@@ -1690,10 +1942,14 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
                                    sizeof(*scan.stride_assignments));
   scan.invariant_aliases = calloc(scan.local_count == 0 ? 1 : scan.local_count,
                                   sizeof(*scan.invariant_aliases));
+  scan.scaled_aliases = calloc(scan.local_count == 0 ? 1 : scan.local_count,
+                               sizeof(*scan.scaled_aliases));
   if (scan.assignment_counts == NULL || scan.strides == NULL || scan.stride_assignments == NULL ||
-      scan.invariant_aliases == NULL)
+      scan.invariant_aliases == NULL || scan.scaled_aliases == NULL)
     goto done;
-  parse_exit_countdown_backedge(&scan, loop->children[0]);
+  if (!parse_top_tested_backedge(&scan, loop->children[0]) &&
+      !parse_exit_countdown_backedge(&scan, loop->children[0]))
+    parse_trailing_counted_backedge(&scan, loop->children[0]);
   scan_versionable_loop(&scan, loop->children[0]);
   if (scan.rejected || !scan.has_backedge || scan.counter_local >= scan.local_count ||
       scan.assignment_counts[scan.counter_local] != 1)
@@ -1715,12 +1971,14 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
         scan.strides[group->base_local] > INT32_MAX ||
         local_value_type(context->function, group->base_local) != WASM_VALUE_I32 ||
         local_value_type(context->function, scan.counter_local) != WASM_VALUE_I32 ||
-        group->maximum_end > context->memory_bytes)
+        group->maximum_end > context->memory_bytes ||
+        !top_pointer_update_is_last(&scan, group->base_local))
       continue;
     if (best == SIZE_MAX || group->access_count > scan.groups[best].access_count)
       best = index;
   }
   if (scan.invariant_group.valid && !scan.has_store && scan.invariant_group.access_count >= 2 &&
+      top_pointer_update_is_last(&scan, scan.invariant_group.induction_local) &&
       scan.invariant_group.all_word_aligned &&
       scan.invariant_group.induction_local < scan.local_count &&
       scan.invariant_group.induction_local != scan.counter_local &&
@@ -1795,11 +2053,47 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
      * negligible compared with the checks removed from every iteration. */
     plan.needs_alignment_guard = plan.use_word_pointer;
   }
+  if (!plan.valid && scan.scaled_index_update != NULL &&
+      scan.trip_kind == LOOP_TRIP_INCREMENT_TO_LIMIT &&
+      scan.stride_assignments[scan.counter_local] && scan.strides[scan.counter_local] == 1 &&
+      local_value_type(context->function, scan.counter_local) == WASM_VALUE_I32) {
+    best = SIZE_MAX;
+    for (index = 0; index < scan.scaled_group_count; ++index) {
+      const ScaledAccessGroup *group = &scan.scaled_groups[index];
+      if (group->access_count < 2 || !group->all_word_aligned || (group->scale & 3u) != 0 ||
+          group->maximum_end > context->memory_bytes ||
+          (group->base_local != UINT32_MAX &&
+           (group->base_local >= scan.local_count || scan.assignment_counts[group->base_local] != 0 ||
+            local_value_type(context->function, group->base_local) != WASM_VALUE_I32)))
+        continue;
+      if (best == SIZE_MAX || group->access_count > scan.scaled_groups[best].access_count)
+        best = index;
+    }
+    if (best != SIZE_MAX) {
+      const ScaledAccessGroup *group = &scan.scaled_groups[best];
+      plan.valid = true;
+      plan.scaled_index = true;
+      plan.scaled_base_local = group->base_local;
+      plan.base_local = scan.counter_local;
+      plan.counter_local = scan.counter_local;
+      plan.stride = group->scale;
+      plan.minimum_offset = group->minimum_offset;
+      plan.maximum_end = group->maximum_end;
+      plan.use_word_pointer = true;
+      plan.needs_alignment_guard = true;
+      plan.trip_kind = scan.trip_kind;
+      plan.bound_kind = scan.bound_kind;
+      plan.bound_value = scan.bound_value;
+      plan.checked_copy_reuses_memory_bound = scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY &&
+          !scan.has_store && !scan.has_linear_memory_clobbering_import;
+    }
+  }
 done:
   free(scan.assignment_counts);
   free(scan.strides);
   free(scan.stride_assignments);
   free(scan.invariant_aliases);
+  free(scan.scaled_aliases);
   return plan;
 }
 
@@ -1845,7 +2139,11 @@ static bool emit_loop_fast_guard(Context *context, const LoopFastPath *plan, con
   } else
     return false;
 
-  if (!load_slot(context, 2, base_slot) ||
+  bool loaded_base = plan->scaled_index
+      ? (plan->scaled_base_local == UINT32_MAX ? emit(context, "  mov R2, 0")
+          : load_slot(context, 2, local_slot(context->function, plan->scaled_base_local)))
+      : load_slot(context, 2, base_slot);
+  if (!loaded_base ||
       (plan->promote_loop_locals && !emit(context, "  mov R11, R2")))
     return false;
   if (plan->has_invariant_loaded_base &&
@@ -1877,6 +2175,16 @@ static bool emit_loop_fast_guard(Context *context, const LoopFastPath *plan, con
         !emit(context, "  jt R4, %s", checked_label) || !emit(context, "  mov R4, %u", maximum_base))
       return false;
   }
+  if (plan->scaled_index) {
+    /* Bound the LAST index before multiplying the first one. This proves
+     * that neither Wasm's scaled arithmetic nor the full byte span wraps,
+     * including when an invariant base local has its high bit set. */
+    return emit(context, "  isub R4, R2") && emit(context, "  idiv R4, %u", plan->stride) &&
+        emit(context, "  mov R1, R10") && emit(context, "  isub R1, 1") &&
+        emit(context, "  igt R1, R4") && emit(context, "  jt R1, %s", checked_label) &&
+        load_slot(context, 1, counter_slot) && emit(context, "  imul R1, %u", plan->stride) &&
+        emit(context, "  iadd R2, R1");
+  }
   return emit(context, "  isub R4, R2") && emit(context, "  idiv R4, %u", plan->stride) &&
          emit(context, "  isub R3, 1") && emit(context, "  igt R3, R4") &&
          emit(context, "  jt R3, %s", checked_label);
@@ -1899,12 +2207,16 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
   }
   context->fast_memory_active = fast;
   if (fast) {
-    context->fast_memory_base_local = plan->base_local;
+    context->fast_memory_base_local = plan->scaled_index ? UINT32_MAX : plan->base_local;
     context->fast_memory_minimum_offset = plan->minimum_offset;
     context->fast_memory_maximum_end = plan->maximum_end;
     context->fast_word_pointer_active = plan->use_word_pointer;
-    context->fast_word_pointer_base_local = plan->base_local;
+    context->fast_word_pointer_base_local = plan->scaled_index ? UINT32_MAX : plan->base_local;
     context->fast_word_pointer_stride = plan->stride / 4u;
+    context->fast_scaled_index_active = plan->scaled_index;
+    context->fast_scaled_index_local = plan->counter_local;
+    context->fast_scaled_base_local = plan->scaled_base_local;
+    context->fast_scaled_scale = plan->stride;
     context->fast_invariant_base_active = plan->has_invariant_loaded_base;
     context->fast_invariant_base_address = plan->invariant_base_address;
     context->fast_invariant_origin_offset = plan->invariant_origin_offset;
@@ -1928,6 +2240,7 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
               store_slot(context, local_slot(context->function, plan->counter_local), 9);
   context->fast_memory_active = false;
   context->fast_word_pointer_active = false;
+  context->fast_scaled_index_active = false;
   context->fast_invariant_base_active = false;
   context->fast_has_invariant_alias = false;
   context->fast_bound_active = false;
@@ -2284,6 +2597,34 @@ static bool make_fast_word_pointer(Context *context, const WasmExpr *expression,
   bool preserve_tee = expression->kind == WASM_EXPR_LOCAL_SET && expression->is_tee &&
                       expression->child_count == 1;
   uint32_t local, offset, base;
+
+  if (context->fast_scaled_index_active) {
+    ScaledPointer scaled = {0};
+    if (!parse_scaled_pointer(context, expression, context->fast_scaled_index_local, NULL, &scaled) ||
+        scaled.scale != context->fast_scaled_scale || scaled.base_local != context->fast_scaled_base_local)
+      return false;
+    Value result = {.slot = local_slot(context->function, context->fast_scaled_index_local),
+        .type = WASM_VALUE_I32, .present = true, .is_borrowed = true,
+        .has_address_identity = true, .address_base_local = UINT32_MAX, .address_offset = scaled.offset};
+    if (!fast_loop_covers_access(context, result, memory_offset, 4) ||
+        !has_cached_word_operand(context, result, memory_offset))
+      return false;
+    if (scaled.has_tee) {
+      Value alias = result;
+      alias.slot = local_slot(context->function, scaled.tee_local);
+      alias.address_offset = scaled.tee_offset;
+      /* R13 stores only the target address. Reconstruct the exact byte value
+       * for observable local.tee side effects, even if all loads use R13. */
+      if (!emit(context, "  mov R1, R13") || !emit(context, "  isub R1, %u", LINEAR_BASE) ||
+          !emit(context, "  imul R1, 4") ||
+          (scaled.tee_offset != 0 && !emit(context, "  iadd R1, 0x%08X", scaled.tee_offset)) ||
+          !store_slot(context, alias.slot, 1))
+        return false;
+      assign_local_address_identity(context, scaled.tee_local, &alias);
+    }
+    *pointer = result;
+    return true;
+  }
 
   if (context->fast_invariant_base_active) {
     FastInvariantPointer invariant = {0};
@@ -4341,6 +4682,9 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
      * induction-local assignment. Updating here, rather than at a branch,
      * remains correct even when structured control has multiple backedges. */
     if (context->fast_word_pointer_active && expression->index == context->fast_word_pointer_base_local &&
+        !emit(context, "  iadd R13, %u", context->fast_word_pointer_stride))
+      return false;
+    if (context->fast_scaled_index_active && expression->index == context->fast_scaled_index_local &&
         !emit(context, "  iadd R13, %u", context->fast_word_pointer_stride))
       return false;
     if (local_value_type(context->function, expression->index) == WASM_VALUE_I32) {

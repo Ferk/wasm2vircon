@@ -341,11 +341,17 @@ if(BUILD_TESTING)
       get_filename_component(case_name "${case_directory}" NAME)
       wasm2vircon_test_metadata("${metadata_file}" sim_commands case_sim_commands)
       if(case_sim_commands)
+        wasm2vircon_test_metadata("${metadata_file}" source case_source)
+        set(simulator_runner run-rom-tests.cmake)
+        if(case_source MATCHES "\\.wat$")
+          set(simulator_runner run-wasm-tests.cmake)
+        endif()
         set(simulator_test_name "${case_name}-simulator")
         add_test(
           NAME ${simulator_test_name}
           COMMAND ${CMAKE_COMMAND}
             -DTOOL=$<TARGET_FILE:wasm2vircon>
+            -DWASM_AS=${WASM_AS_EXECUTABLE}
             -DCLANG=${CLANG_EXECUTABLE}
             -DCXX=${WASM2VIRCON_CXX_COMPILER}
             -DCXX_SYSROOT=${WASM2VIRCON_CXX_SYSROOT}
@@ -360,7 +366,7 @@ if(BUILD_TESTING)
             -DTEST_MODE=simulator
             -DV32SIM=${WASM2VIRCON_V32SIM_EXECUTABLE}
             -DV32SIM_BIOS=${WASM2VIRCON_V32SIM_BIOS}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run-rom-tests.cmake
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/${simulator_runner}
         )
         set_tests_properties(${simulator_test_name} PROPERTIES LABELS simulator)
       endif()

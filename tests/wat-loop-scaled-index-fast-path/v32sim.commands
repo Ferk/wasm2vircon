@@ -1,0 +1,4 @@
+watch GPU_DrawingPointY == 700
+continue
+print/d GPU_DrawingPointX
+quit
