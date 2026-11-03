@@ -23,6 +23,17 @@ static bool append_instruction(VirconIrProgram *program, Diagnostics *diagnostic
   return copy != NULL && vircon_ir_append_generated_instruction(program, copy, diagnostics);
 }
 
+/* Models the semantic address-space annotation supplied by lowering. */
+static bool append_linear_instruction(VirconIrProgram *program, Diagnostics *diagnostics, const char *text) {
+  if (!append_instruction(program, diagnostics, text))
+    return false;
+  VirconIrNode *node = &program->nodes[program->count - 1];
+  for (size_t i = 0; i < node->operand_count; ++i)
+    if (node->operands[i].kind == VIRCON_IR_OPERAND_MEMORY_REGISTER)
+      node->operands[i].is_linear_memory = true;
+  return true;
+}
+
 /* Returns failure after disposing all test-owned compiler state. */
 static int fail(VirconIrProgram *program, FILE *diagnostic_stream, int code) {
   vircon_ir_dispose(program);
@@ -248,6 +259,39 @@ int main(void) {
       program.nodes[18].operands[0].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
       program.nodes[18].operands[0].displacement != -3)
     return fail(&program, diagnostic_stream, 23);
+
+  vircon_ir_dispose(&program);
+  vircon_ir_init(&program);
+  if (!append_linear_instruction(&program, &diagnostics, "  mov [R13], R1") ||
+      !append_instruction(&program, &diagnostics, "  mov [BP-1], R2") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R2, [R13]") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R3, [R13+1]") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov [R13+2], R4") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R5, [R13+1]") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov [R13+1], R4") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R6, [R13+1]") ||
+      !append_instruction(&program, &diagnostics, "  iadd R13, 1") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R7, [R13]") ||
+      !append_instruction(&program, &diagnostics, "  mov [R8], R1") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R0, [R13]") ||
+      !append_instruction(&program, &diagnostics, "  call __unknown_memory_writer") ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R1, [R13]") ||
+      !vircon_ir_append_label(&program, "__memory_join", &diagnostics) ||
+      !append_linear_instruction(&program, &diagnostics, "  mov R2, [R13]"))
+    return fail(&program, diagnostic_stream, 24);
+  vircon_ir_optimize_local(&program);
+  if (program.count != 16 ||
+      program.nodes[2].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[2].operands[1].reg != VIRCON_IR_REGISTER_R1 ||
+      program.nodes[5].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[5].operands[1].reg != VIRCON_IR_REGISTER_R3 ||
+      program.nodes[7].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[7].operands[1].reg != VIRCON_IR_REGISTER_R4 ||
+      program.nodes[9].operands[1].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
+      program.nodes[11].operands[1].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
+      program.nodes[13].operands[1].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
+      program.nodes[15].operands[1].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER)
+    return fail(&program, diagnostic_stream, 25);
 
   vircon_ir_dispose(&program);
   fclose(diagnostic_stream);

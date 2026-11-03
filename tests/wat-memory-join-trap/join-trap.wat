@@ -1,0 +1,16 @@
+(module
+  (import "env" "vircon_gpu_set_drawing_point" (func $point (param i32 i32)))
+  (memory 1)
+  (func $check (param $take i32)
+    (local $p i32) (local $alias i32) (local $discard i32)
+    (local.set $p (i32.const 65532))
+    (local.set $alias (local.get $p))
+    (local.set $discard (i32.load (local.get $alias)))
+    (call $point (i32.const 77) (i32.const 704))
+    (if (local.get $take) (then (local.set $p (i32.const 65536))))
+    ;; The alias still names the OLD address; p no longer shares its proof.
+    (local.set $discard (i32.load (local.get $alias)))
+    (local.set $discard (i32.load (local.get $p)))
+    (call $point (i32.const 99) (i32.const 704)))
+  (func $entry (call $check (i32.const 1)))
+  (export "main" (func $entry)))

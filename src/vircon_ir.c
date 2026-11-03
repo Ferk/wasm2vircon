@@ -538,6 +538,33 @@ static void rewrite_as_constant_move(VirconIrNode *node, uint32_t value, bool co
   node->opcode = VIRCON_IR_OPCODE_MOV;
 }
 
+/* One word in proven linear RAM. The base is a symbolic register VALUE,
+ * so reusing a hardware register for another pointer cannot reuse stale data. */
+typedef struct LinearWordFact {
+  uint64_t base, value;
+  int32_t displacement;
+  bool constant_known;
+  uint32_t constant;
+} LinearWordFact;
+
+/* Only operands explicitly annotated by lowering may bypass frame-store
+ * invalidation. Absolute and arbitrary indirect stores remain alias barriers. */
+static bool linear_word_operand(const VirconIrOperand *operand) {
+  return operand->kind == VIRCON_IR_OPERAND_MEMORY_REGISTER && operand->is_linear_memory &&
+         is_general_register(operand->reg);
+}
+
+static LinearWordFact *linear_word_fact(LinearWordFact *facts, size_t *count,
+                                        uint64_t base, int32_t displacement) {
+  for (size_t i = 0; i < *count; ++i)
+    if (facts[i].base == base && facts[i].displacement == displacement)
+      return &facts[i];
+  if (*count == 16)
+    *count = 0;
+  facts[*count] = (LinearWordFact){.base = base, .displacement = displacement};
+  return &facts[(*count)++];
+}
+
 /* Simplifies frame copies and constant integer expressions that are provably
  * local to one straight-line region. Labels and calls deliberately end the
  * region; this pass is not a register allocator and never carries facts across
@@ -548,6 +575,8 @@ void vircon_ir_optimize_local(VirconIrProgram *program) {
   uint32_t register_constants[VIRCON_IR_REGISTER_BP + 1] = {0};
   FrameValueFact frame_values[128] = {{0}};
   size_t frame_value_count = 0;
+  LinearWordFact linear_words[16] = {{0}};
+  size_t linear_word_count = 0;
   uint64_t next_value = 1;
   size_t read_index, write_index = 0;
 
@@ -556,6 +585,7 @@ void vircon_ir_optimize_local(VirconIrProgram *program) {
     bool remove = false;
 
     if (node->kind != VIRCON_IR_NODE_INSTRUCTION) {
+      linear_word_count = 0;
       clear_value_facts(register_values, register_constant_known, &frame_value_count);
     } else if (node->operand_count == 2 && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
                is_general_register(node->operands[0].reg) &&
@@ -592,7 +622,44 @@ void vircon_ir_optimize_local(VirconIrProgram *program) {
       VirconIrOperand *source = &node->operands[1];
       int32_t slot;
 
-      if (destination->kind == VIRCON_IR_OPERAND_REGISTER && frame_slot_operand(source, &slot)) {
+      if (destination->kind == VIRCON_IR_OPERAND_REGISTER && linear_word_operand(source)) {
+        VirconIrRegister reg = destination->reg, base_reg = source->reg, forwarding_reg;
+        if (register_values[base_reg] == 0)
+          register_values[base_reg] = next_value++;
+        LinearWordFact *fact = linear_word_fact(linear_words, &linear_word_count,
+            register_values[base_reg], source->has_displacement ? source->displacement : 0);
+        if (fact->value == 0)
+          fact->value = next_value++;
+        if (register_values[reg] == fact->value)
+          remove = true;
+        else if (find_register_holding_value(register_values, fact->value, reg, &forwarding_reg)) {
+          memset(source, 0, sizeof(*source));
+          source->kind = VIRCON_IR_OPERAND_REGISTER;
+          source->reg = forwarding_reg;
+        }
+        register_values[reg] = fact->value;
+        register_constant_known[reg] = fact->constant_known;
+        register_constants[reg] = fact->constant;
+      } else if (linear_word_operand(destination) && source->kind == VIRCON_IR_OPERAND_REGISTER) {
+        VirconIrRegister reg = source->reg, base_reg = destination->reg;
+        if (register_values[base_reg] == 0)
+          register_values[base_reg] = next_value++;
+        uint64_t base = register_values[base_reg];
+        /* Different symbolic bases might name the same word. Only distinct
+         * word displacements from the SAME base are known disjoint. */
+        size_t kept = 0;
+        for (size_t i = 0; i < linear_word_count; ++i)
+          if (linear_words[i].base == base)
+            linear_words[kept++] = linear_words[i];
+        linear_word_count = kept;
+        LinearWordFact *fact = linear_word_fact(linear_words, &linear_word_count, base,
+            destination->has_displacement ? destination->displacement : 0);
+        if (register_values[reg] == 0)
+          register_values[reg] = next_value++;
+        fact->value = register_values[reg];
+        fact->constant_known = register_constant_known[reg];
+        fact->constant = register_constants[reg];
+      } else if (destination->kind == VIRCON_IR_OPERAND_REGISTER && frame_slot_operand(source, &slot)) {
         VirconIrRegister reg = destination->reg;
         FrameValueFact *fact = frame_value_fact(frame_values, &frame_value_count, slot);
         VirconIrRegister forwarding_reg;
@@ -665,6 +732,9 @@ void vircon_ir_optimize_local(VirconIrProgram *program) {
                  destination->kind == VIRCON_IR_OPERAND_MEMORY_ABSOLUTE) {
         /* An indirect store could alias a compiler frame word. */
         clear_frame_value_facts(&frame_value_count);
+        if (destination->kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
+            destination->reg != VIRCON_IR_REGISTER_SP)
+          linear_word_count = 0;
       }
     } else {
       if (node->operand_count != 0 && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
@@ -672,11 +742,15 @@ void vircon_ir_optimize_local(VirconIrProgram *program) {
         register_values[node->operands[0].reg] = next_value++;
         register_constant_known[node->operands[0].reg] = false;
       }
-      if (node->opcode == VIRCON_IR_OPCODE_SETS)
+      if (node->opcode == VIRCON_IR_OPCODE_SETS) {
+        linear_word_count = 0;
         clear_value_facts(register_values, register_constant_known, &frame_value_count);
+      }
       if (node->opcode == VIRCON_IR_OPCODE_CALL || node->opcode == VIRCON_IR_OPCODE_JMP ||
-          node->opcode == VIRCON_IR_OPCODE_RET || node->opcode == VIRCON_IR_OPCODE_HLT)
+          node->opcode == VIRCON_IR_OPCODE_RET || node->opcode == VIRCON_IR_OPCODE_HLT) {
+        linear_word_count = 0;
         clear_value_facts(register_values, register_constant_known, &frame_value_count);
+      }
     }
 
     if (remove) {

@@ -2,8 +2,8 @@
   (memory 1)
   (data (i32.const 100) "\04\00\00\00")
 
-  ;; The store can alias the memory-backed loop limit. The versioner must not
-  ;; retain that limit in R10 or create a fast copy around this loop.
+  ;; The store can alias the memory-backed loop limit. The versioner may
+  ;; hoist it only behind a complete-span disjointness guard.
   (func $entry
     (local $pointer i32)
     (local $index i32)

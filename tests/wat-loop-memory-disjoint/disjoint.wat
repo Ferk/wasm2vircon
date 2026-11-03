@@ -1,0 +1,78 @@
+(module
+  (import "env" "vircon_gpu_set_drawing_point" (func $point (param i32 i32)))
+  (memory 1)
+  ;; A dynamically placed array can overlap all or part of the limit word.
+  ;; Every store belongs to the scaled group, so the complete span must be
+  ;; disjoint before the fast copy may retain the memory-backed bound.
+  (func $scan (param $base i32) (param $count i32) (result i32)
+    (local $i i32) (local $p i32) (local $discard i32)
+    (i32.store (i32.const 100) (local.get $count))
+    (loop $scan
+      (if (i32.lt_s (local.get $i) (i32.load (i32.const 100)))
+        (then
+          (i32.store (local.tee $p (i32.add (local.get $base)
+            (i32.shl (local.get $i) (i32.const 4)))) (i32.const 0))
+          (local.set $discard (i32.load offset=4 (local.get $p)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $scan))))
+    (local.get $i))
+  ;; Field aliases established before a branch must survive when that branch
+  ;; changes memory but leaves both pointer locals untouched.
+  (func $aliases (param $take i32) (result i32)
+    (local $p i32) (local $field i32) (local $i i32)
+    (local.set $p (i32.const 256))
+    (loop $walk
+      (local.set $field (i32.add (local.get $p) (i32.const 8)))
+      (i32.store (local.get $p) (i32.const 7))
+      (if (local.get $take)
+        (then (i32.store (local.get $field) (i32.const 9)))
+        (else (i32.store (local.get $field) (i32.const 11))))
+      (i32.store offset=4 (local.get $field) (i32.load (local.get $p)))
+      (local.set $p (i32.add (local.get $p) (i32.const 16)))
+      (br_if $walk (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 2))))
+    (i32.add (i32.load (i32.const 280)) (i32.load (i32.const 284))))
+  ;; Changing an alias in either arm must prevent stale identities at the join.
+  (func $changed_alias (param $take i32) (result i32)
+    (local $p i32) (local $field i32)
+    (local.set $p (i32.const 512))
+    (i32.store (local.get $p) (i32.const 19))
+    (local.set $field (local.get $p))
+    (if (local.get $take) (then (local.set $field (i32.const 516))))
+    (i32.store (local.get $field) (i32.const 23))
+    (i32.load (local.get $p)))
+  ;; A canonical bottom-tested pointer loop needs the same envelope proof.
+  (func $stride (param $p i32) (result i32)
+    (local $i i32) (local $discard i32)
+    (i32.store (i32.const 100) (i32.const 4))
+    (loop $walk
+      (i32.store offset=8 (local.get $p) (i32.const 0))
+      (local.set $discard (i32.load (local.get $p)))
+      (local.set $discard (i32.load offset=4 (local.get $p)))
+      (local.set $p (i32.add (local.get $p) (i32.const 8)))
+      (br_if $walk (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                            (i32.load (i32.const 100)))))
+    (local.get $i))
+  ;; A byte store must invalidate a cached whole word that overlaps it.
+  (func $overlap (param $p i32) (result i32)
+    (i32.store (local.get $p) (i32.const 0))
+    (i32.store8 offset=1 (local.get $p) (i32.const 255))
+    (i32.load (local.get $p)))
+  (func $entry
+    (local $errors i32)
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $scan (i32.const 32) (i32.const 4)) (i32.const 4))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $scan (i32.const 104) (i32.const 4)) (i32.const 4))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $scan (i32.const 100) (i32.const 4)) (i32.const 1))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $scan (i32.const 84) (i32.const 4)) (i32.const 2))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $scan (i32.const 99) (i32.const 4)) (i32.const 1))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $aliases (i32.const 0)) (i32.const 18))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $aliases (i32.const 1)) (i32.const 16))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $changed_alias (i32.const 0)) (i32.const 23))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $changed_alias (i32.const 1)) (i32.const 19))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $stride (i32.const 0)) (i32.const 4))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $stride (i32.const 104)) (i32.const 4))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $stride (i32.const 92)) (i32.const 1))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $stride (i32.const 84)) (i32.const 2))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $scan (i32.const -1) (i32.const 0)) (i32.const 0))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $scan (i32.const -1) (i32.const -1)) (i32.const 0))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $overlap (i32.const 512)) (i32.const 65280))))
+    (call $point (local.get $errors) (i32.const 703)))
+  (export "main" (func $entry)))

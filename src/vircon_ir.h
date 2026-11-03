@@ -124,6 +124,9 @@ typedef struct VirconIrOperand {
   unsigned hexadecimal_digits;
   int32_t displacement;
   bool has_displacement;
+  /* Lowering proved this operand addresses Wasm linear RAM, disjoint from
+   * compiler stack/frame storage. Never inferred from a register name. */
+  bool is_linear_memory;
   char *symbol;
 } VirconIrOperand;
 
