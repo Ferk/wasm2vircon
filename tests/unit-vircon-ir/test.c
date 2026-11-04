@@ -41,6 +41,58 @@ static int fail(VirconIrProgram *program, FILE *diagnostic_stream, int code) {
   return code;
 }
 
+/* The two incoming stores have different values, but each predecessor makes
+ * R6 equal to its own current [R13] word. The join must merge that relation. */
+static bool test_cfg_memory_merges(Diagnostics *diagnostics) {
+  VirconIrProgram program;
+  vircon_ir_init(&program);
+  bool success = false;
+  if (!append_instruction(&program, diagnostics, "  jf R2, __other_value") ||
+      !append_instruction(&program, diagnostics, "  mov R6, 7") ||
+      !append_linear_instruction(&program, diagnostics, "  mov [R13], R6") ||
+      !append_instruction(&program, diagnostics, "  jmp __merged_value") ||
+      !vircon_ir_append_label(&program, "__other_value", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  mov R6, 9") ||
+      !append_linear_instruction(&program, diagnostics, "  mov [R13], R6") ||
+      !vircon_ir_append_label(&program, "__merged_value", diagnostics) ||
+      !append_linear_instruction(&program, diagnostics, "  mov R0, [R13]") ||
+      !append_instruction(&program, diagnostics, "  jf R2, __clobbered_value") ||
+      !append_instruction(&program, diagnostics, "  mov R6, 11") ||
+      !vircon_ir_append_label(&program, "__clobbered_value", diagnostics) ||
+      !append_linear_instruction(&program, diagnostics, "  mov R1, [R13]") ||
+      !append_instruction(&program, diagnostics, "  call __unknown") ||
+      !append_linear_instruction(&program, diagnostics, "  mov R3, [R13]") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  vircon_ir_forward_memory(&program);
+  if (program.nodes[8].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[8].operands[1].reg != VIRCON_IR_REGISTER_R6 ||
+      /* R0 also retains the value across the second branch. */
+      program.nodes[12].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[12].operands[1].reg != VIRCON_IR_REGISTER_R0 ||
+      program.nodes[14].operands[1].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER)
+    goto done;
+  vircon_ir_dispose(&program);
+  vircon_ir_init(&program);
+  if (!append_linear_instruction(&program, diagnostics, "  mov [R13], R6") ||
+      !vircon_ir_append_label(&program, "__loop_header", diagnostics) ||
+      !append_linear_instruction(&program, diagnostics, "  mov R0, [R13]") ||
+      !append_instruction(&program, diagnostics, "  mov [R8], R4") ||
+      !append_instruction(&program, diagnostics, "  jt R2, __loop_header") ||
+      !append_instruction(&program, diagnostics, "  jf R2, __pointer_join") ||
+      !append_instruction(&program, diagnostics, "  iadd R13, 1") ||
+      !vircon_ir_append_label(&program, "__pointer_join", diagnostics) ||
+      !append_linear_instruction(&program, diagnostics, "  mov R1, [R13]") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  vircon_ir_forward_memory(&program);
+  success = program.nodes[2].operands[1].kind == VIRCON_IR_OPERAND_MEMORY_REGISTER &&
+            program.nodes[8].operands[1].kind == VIRCON_IR_OPERAND_MEMORY_REGISTER;
+done:
+  vircon_ir_dispose(&program);
+  return success;
+}
+
 /* Verifies that generated target operations become structured, typed nodes. */
 int main(void) {
   Diagnostics diagnostics;
@@ -56,6 +108,10 @@ int main(void) {
   if (diagnostic_stream == NULL)
     return 1;
   diagnostics_init(&diagnostics, diagnostic_stream);
+  if (!test_cfg_memory_merges(&diagnostics)) {
+    fclose(diagnostic_stream);
+    return 26;
+  }
   vircon_ir_init(&program);
 
   if (!append_instruction(&program, &diagnostics, "  mov R1, 0xFFFFFFFF") ||

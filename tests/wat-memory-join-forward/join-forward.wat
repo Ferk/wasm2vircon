@@ -1,0 +1,20 @@
+(module
+  (import "env" "vircon_gpu_set_drawing_point" (func $point (param i32 i32)))
+  (memory 1)
+  (func $choose (param $take i32) (result i32)
+    (local $p i32) (local $i i32)
+    (local.set $p (i32.const 256))
+    (loop $walk
+      (if (local.get $take)
+        (then (i32.store (local.get $p) (i32.const 7)))
+        (else (i32.store (local.get $p) (i32.const 9))))
+      (i32.store offset=4 (local.get $p) (i32.load (local.get $p)))
+      (local.set $p (i32.add (local.get $p) (i32.const 8)))
+      (br_if $walk (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 2))))
+    (i32.load (i32.const 268)))
+  (func $entry
+    (local $errors i32)
+    (local.set $errors (i32.ne (call $choose (i32.const 0)) (i32.const 9)))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $choose (i32.const 1)) (i32.const 7))))
+    (call $point (local.get $errors) (i32.const 705)))
+  (export "main" (func $entry)))

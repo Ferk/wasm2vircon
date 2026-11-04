@@ -914,6 +914,242 @@ static bool ir_successors(const VirconIrProgram *program, const IrLabelEntry *la
   return index + 1 == program->count || add_ir_successor(program, node, index + 1, successors, count);
 }
 
+/* Shared CFG for analyses over the selected target instructions. Calls have a
+ * fallthrough edge and an independent callee entry; no caller facts enter a
+ * callee. Unknown indirect targets are additional empty-fact entry points. */
+typedef struct IrCfg {
+  size_t count;
+  size_t (*successors)[2];
+  size_t *successor_counts, *predecessor_offsets, *predecessors;
+  bool *roots;
+} IrCfg;
+
+static void dispose_ir_cfg(IrCfg *cfg) {
+  free(cfg->successors);
+  free(cfg->successor_counts);
+  free(cfg->predecessor_offsets);
+  free(cfg->predecessors);
+  free(cfg->roots);
+  memset(cfg, 0, sizeof(*cfg));
+}
+
+/* A bounded analysis may decline on allocation failure or malformed IR. No
+ * program mutation takes place until its complete analysis has succeeded. */
+static bool build_ir_cfg(const VirconIrProgram *program, IrCfg *cfg) {
+  IrLabelEntry *labels = NULL;
+  size_t *cursors = NULL;
+  size_t count = program->count, label_count = 0, label_index = 0;
+  bool indirect = false, success = false;
+  memset(cfg, 0, sizeof(*cfg));
+  if (count == 0 || count > SIZE_MAX / (2 * sizeof(size_t)))
+    return false;
+  cfg->count = count;
+  cfg->successors = calloc(count, sizeof(*cfg->successors));
+  cfg->successor_counts = calloc(count, sizeof(size_t));
+  cfg->predecessor_offsets = calloc(count + 1, sizeof(size_t));
+  cfg->predecessors = calloc(2 * count, sizeof(size_t));
+  cfg->roots = calloc(count, sizeof(bool));
+  cursors = calloc(count, sizeof(size_t));
+  for (size_t i = 0; i < count; ++i)
+    label_count += program->nodes[i].kind == VIRCON_IR_NODE_LABEL;
+  labels = calloc(label_count == 0 ? 1 : label_count, sizeof(*labels));
+  if (cfg->successors == NULL || cfg->successor_counts == NULL || cfg->predecessor_offsets == NULL ||
+      cfg->predecessors == NULL || cfg->roots == NULL || cursors == NULL || labels == NULL)
+    goto done;
+  for (size_t i = 0; i < count; ++i)
+    if (program->nodes[i].kind == VIRCON_IR_NODE_LABEL)
+      labels[label_index++] = (IrLabelEntry){.name = program->nodes[i].name, .index = i};
+  qsort(labels, label_count, sizeof(*labels), compare_ir_labels);
+  cfg->roots[0] = true;
+  for (size_t i = 0; i < count; ++i) {
+    const VirconIrNode *node = &program->nodes[i];
+    bool unknown;
+    if (!ir_successors(program, labels, label_count, i, cfg->successors[i],
+                        &cfg->successor_counts[i], &unknown))
+      goto done;
+    indirect |= unknown;
+    for (size_t j = 0; j < cfg->successor_counts[i]; ++j)
+      ++cfg->predecessor_offsets[cfg->successors[i][j] + 1];
+    if (node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_CALL &&
+        node->operand_count == 1 && node->operands[0].kind == VIRCON_IR_OPERAND_SYMBOL) {
+      size_t target;
+      if (find_ir_label(labels, label_count, node->operands[0].symbol, &target))
+        cfg->roots[target] = true;
+    }
+  }
+  for (size_t i = 0; i < count; ++i) {
+    cfg->predecessor_offsets[i + 1] += cfg->predecessor_offsets[i];
+    cursors[i] = cfg->predecessor_offsets[i];
+  }
+  for (size_t i = 0; i < count; ++i)
+    for (size_t j = 0; j < cfg->successor_counts[i]; ++j) {
+      size_t target = cfg->successors[i][j];
+      cfg->predecessors[cursors[target]++] = i;
+    }
+  for (size_t i = 0; i < count; ++i) {
+    if (cfg->predecessor_offsets[i] == cfg->predecessor_offsets[i + 1])
+      cfg->roots[i] = true;
+    /* The selected IR permits arbitrary indirect code addresses. Until its
+     * target set is explicit, every label is a possible empty-fact entry. */
+    if (indirect && program->nodes[i].kind == VIRCON_IR_NODE_LABEL)
+      cfg->roots[i] = true;
+  }
+  success = true;
+done:
+  free(labels);
+  free(cursors);
+  if (!success)
+    dispose_ir_cfg(cfg);
+  return success;
+}
+
+#define CFG_MEMORY_WORD_LIMIT 128u
+/* Each entry denotes a word relative to the CURRENT value of its base
+ * register. Its state is the set of registers equal to that word. This
+ * relational representation permits a phi-like merge: incoming numeric
+ * values may differ, provided each predecessor establishes the same equality. */
+typedef struct CfgMemoryWord {
+  VirconIrRegister base;
+  int32_t displacement;
+} CfgMemoryWord;
+
+static size_t cfg_memory_word(const CfgMemoryWord *words, size_t count, const VirconIrOperand *operand) {
+  if (!linear_word_operand(operand))
+    return SIZE_MAX;
+  int32_t displacement = operand->has_displacement ? operand->displacement : 0;
+  for (size_t i = 0; i < count; ++i)
+    if (words[i].base == operand->reg && words[i].displacement == displacement)
+      return i;
+  return SIZE_MAX;
+}
+
+static void cfg_memory_kill_register(const CfgMemoryWord *words, size_t count, uint32_t *facts,
+                                      VirconIrRegister reg) {
+  for (size_t i = 0; i < count; ++i)
+    facts[i] = words[i].base == reg ? 0 : facts[i] & ~(UINT32_C(1) << reg);
+}
+
+/* Transfer original instructions, including loads that will subsequently be
+ * replaced. All replacements are equivalent under the converged input facts. */
+static void cfg_memory_transfer(const VirconIrNode *node, const CfgMemoryWord *words,
+                                 size_t count, uint32_t *facts) {
+  if (node->kind != VIRCON_IR_NODE_INSTRUCTION)
+    return;
+  if (node->opcode == VIRCON_IR_OPCODE_CALL || node->opcode == VIRCON_IR_OPCODE_SETS) {
+    memset(facts, 0, count * sizeof(*facts));
+    return;
+  }
+  if (node->opcode == VIRCON_IR_OPCODE_MOV && node->operand_count == 2) {
+    const VirconIrOperand *destination = &node->operands[0], *source = &node->operands[1];
+    size_t word = cfg_memory_word(words, count, source);
+    if (destination->kind == VIRCON_IR_OPERAND_REGISTER) {
+      uint32_t source_bit = source->kind == VIRCON_IR_OPERAND_REGISTER
+          ? UINT32_C(1) << source->reg : 0;
+      bool copies[CFG_MEMORY_WORD_LIMIT];
+      for (size_t i = 0; i < count; ++i)
+        copies[i] = (facts[i] & source_bit) != 0;
+      cfg_memory_kill_register(words, count, facts, destination->reg);
+      for (size_t i = 0; i < count; ++i)
+        if ((copies[i] || i == word) && words[i].base != destination->reg)
+          facts[i] |= UINT32_C(1) << destination->reg;
+      return;
+    }
+    word = cfg_memory_word(words, count, destination);
+    if (word != SIZE_MAX) {
+      for (size_t i = 0; i < count; ++i)
+        if (words[i].base != destination->reg)
+          facts[i] = 0;
+      facts[word] = source->kind == VIRCON_IR_OPERAND_REGISTER
+          ? UINT32_C(1) << source->reg : 0;
+    } else if (destination->kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
+               (destination->reg != VIRCON_IR_REGISTER_BP && destination->reg != VIRCON_IR_REGISTER_SP)) {
+      memset(facts, 0, count * sizeof(*facts));
+    }
+  } else if (node->operand_count != 0 && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
+             opcode_writes_first_register(node->opcode)) {
+    cfg_memory_kill_register(words, count, facts, node->operands[0].reg);
+  }
+}
+
+/* Available memory/register equalities are intersected over every predecessor.
+ * Backedges participate in the same fixed point; a proof from only one arm or
+ * only a previous iteration cannot remove a load. No trapping check is moved. */
+void vircon_ir_forward_memory(VirconIrProgram *program) {
+  CfgMemoryWord words[CFG_MEMORY_WORD_LIMIT];
+  size_t word_count = 0, count = program->count;
+  IrCfg cfg = {0};
+  uint32_t *inputs = NULL, *outputs = NULL;
+  bool *reached = NULL, changed;
+  for (size_t i = 0; i < count; ++i) {
+    const VirconIrNode *node = &program->nodes[i];
+    for (size_t j = 0; j < node->operand_count; ++j) {
+      const VirconIrOperand *operand = &node->operands[j];
+      if (linear_word_operand(operand) && cfg_memory_word(words, word_count, operand) == SIZE_MAX) {
+        if (word_count == CFG_MEMORY_WORD_LIMIT)
+          return;
+        words[word_count++] = (CfgMemoryWord){.base = operand->reg,
+            .displacement = operand->has_displacement ? operand->displacement : 0};
+      }
+    }
+  }
+  /* Cap this optional analysis at 64 MiB for the two state matrices. */
+  if (word_count == 0 || count > (32u * 1024u * 1024u) / sizeof(uint32_t) / word_count ||
+      !build_ir_cfg(program, &cfg))
+    return;
+  inputs = calloc(count * word_count, sizeof(*inputs));
+  outputs = calloc(count * word_count, sizeof(*outputs));
+  reached = calloc(count, sizeof(bool));
+  if (inputs == NULL || outputs == NULL || reached == NULL)
+    goto done;
+  do {
+    changed = false;
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t merged[CFG_MEMORY_WORD_LIMIT] = {0}, result[CFG_MEMORY_WORD_LIMIT];
+      bool incoming = cfg.roots[i];
+      for (size_t edge = cfg.predecessor_offsets[i]; edge < cfg.predecessor_offsets[i + 1]; ++edge) {
+        size_t predecessor = cfg.predecessors[edge];
+        if (!reached[predecessor])
+          continue;
+        for (size_t word = 0; word < word_count; ++word)
+          merged[word] = incoming ? merged[word] & outputs[predecessor * word_count + word]
+                                  : outputs[predecessor * word_count + word];
+        incoming = true;
+      }
+      if (!incoming)
+        continue;
+      memcpy(result, merged, word_count * sizeof(uint32_t));
+      cfg_memory_transfer(&program->nodes[i], words, word_count, result);
+      changed |= !reached[i] || memcmp(outputs + i * word_count, result, word_count * sizeof(uint32_t)) != 0;
+      reached[i] = true;
+      memcpy(inputs + i * word_count, merged, word_count * sizeof(uint32_t));
+      memcpy(outputs + i * word_count, result, word_count * sizeof(uint32_t));
+    }
+  } while (changed);
+  for (size_t i = 0; i < count; ++i) {
+    VirconIrNode *node = &program->nodes[i];
+    if (!reached[i] || node->kind != VIRCON_IR_NODE_INSTRUCTION || node->opcode != VIRCON_IR_OPCODE_MOV ||
+        node->operand_count != 2 || node->operands[0].kind != VIRCON_IR_OPERAND_REGISTER)
+      continue;
+    size_t word = cfg_memory_word(words, word_count, &node->operands[1]);
+    if (word == SIZE_MAX)
+      continue;
+    uint32_t registers = inputs[i * word_count + word] & 0xFFFFu;
+    if (registers != 0) {
+      VirconIrRegister reg = VIRCON_IR_REGISTER_R0;
+      while ((registers & (UINT32_C(1) << reg)) == 0)
+        ++reg;
+      memset(&node->operands[1], 0, sizeof(node->operands[1]));
+      node->operands[1].kind = VIRCON_IR_OPERAND_REGISTER;
+      node->operands[1].reg = reg;
+    }
+  }
+done:
+  free(inputs);
+  free(outputs);
+  free(reached);
+  dispose_ir_cfg(&cfg);
+}
+
 /* Removes stores whose frame word is not live after the store. Liveness is
  * solved over the generated control-flow graph, so stores needed by a branch
  * target or a later function path remain intact. If the IR is malformed or a
