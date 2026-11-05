@@ -138,6 +138,8 @@ int main(int argc, char **argv) {
   vircon_ir_optimize_local(&program);
   vircon_ir_forward_memory(&program);
   vircon_ir_eliminate_dead_frame_stores(&program);
+  vircon_ir_allocate_scalars(&program);
+  vircon_ir_optimize_local(&program);
   if (!emit_vircon_assembly(&program, output_path, &diagnostics))
     goto done;
   status = 0;

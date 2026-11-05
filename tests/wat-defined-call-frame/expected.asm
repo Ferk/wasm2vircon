@@ -6,4 +6,4 @@ mov [SP+3], R1
 call __wasm_function_0
 call __wasm_function_1
 call __wasm_function_2
-mov [BP-1], R1
+mov [BP-2], R1

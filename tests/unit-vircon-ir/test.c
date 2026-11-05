@@ -93,6 +93,82 @@ done:
   return success;
 }
 
+/* Allocation must retain a field value through both arms, preserve the call
+ * ABI, and leave genuine spills when simultaneously live scalars exceed the
+ * available physical registers. */
+static bool test_scalar_allocation(Diagnostics *diagnostics) {
+  VirconIrProgram program;
+  vircon_ir_init(&program);
+  bool success = false;
+  if (!append_instruction(&program, diagnostics, "  push BP") ||
+      !append_instruction(&program, diagnostics, "  mov BP, SP") ||
+      !append_linear_instruction(&program, diagnostics, "  mov R1, [R13]") ||
+      !append_instruction(&program, diagnostics, "  mov [BP-1], R1") ||
+      !append_instruction(&program, diagnostics, "  jf R2, __scalar_else") ||
+      !append_instruction(&program, diagnostics, "  mov R1, 9") ||
+      !append_instruction(&program, diagnostics, "  jmp __scalar_join") ||
+      !vircon_ir_append_label(&program, "__scalar_else", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  mov R1, 11") ||
+      !vircon_ir_append_label(&program, "__scalar_join", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  mov R0, [BP-1]") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  vircon_ir_allocate_scalars(&program);
+  if (program.nodes[3].operands[0].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[10].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[3].operands[0].reg != program.nodes[10].operands[1].reg)
+    goto done;
+  vircon_ir_dispose(&program);
+  vircon_ir_init(&program);
+  if (!append_instruction(&program, diagnostics, "  push BP") ||
+      !append_instruction(&program, diagnostics, "  mov [BP-1], R1") ||
+      !append_instruction(&program, diagnostics, "  call __recursive") ||
+      !append_instruction(&program, diagnostics, "  mov R0, [BP-1]") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  vircon_ir_allocate_scalars(&program);
+  if (program.nodes[1].operands[0].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
+      program.nodes[3].operands[1].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER)
+    goto done;
+  vircon_ir_dispose(&program);
+  vircon_ir_init(&program);
+  if (!append_instruction(&program, diagnostics, "  push BP") ||
+      !append_instruction(&program, diagnostics, "  mov R8, 123"))
+    goto done;
+  for (int i = 1; i <= 20; ++i) {
+    char text[64];
+    snprintf(text, sizeof(text), "  mov [BP-%d], R1", i);
+    if (!append_instruction(&program, diagnostics, text))
+      goto done;
+  }
+  for (int i = 1; i <= 20; ++i) {
+    char text[64];
+    snprintf(text, sizeof(text), "  mov R2, [BP-%d]", i);
+    if (!append_instruction(&program, diagnostics, text) ||
+        !append_instruction(&program, diagnostics, "  iadd R0, R2"))
+      goto done;
+  }
+  if (!append_instruction(&program, diagnostics, "  out GPU_DrawingPointX, R8") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  vircon_ir_allocate_scalars(&program);
+  size_t colored = 0, spilled = 0;
+  for (size_t i = 2; i < 22; ++i) {
+    const VirconIrOperand *operand = &program.nodes[i].operands[0];
+    if (operand->kind == VIRCON_IR_OPERAND_REGISTER) {
+      if (operand->reg == VIRCON_IR_REGISTER_R8 || operand->reg > VIRCON_IR_REGISTER_R13)
+        goto done;
+      ++colored;
+    } else {
+      ++spilled;
+    }
+  }
+  success = colored != 0 && spilled != 0;
+done:
+  vircon_ir_dispose(&program);
+  return success;
+}
+
 /* Verifies that generated target operations become structured, typed nodes. */
 int main(void) {
   Diagnostics diagnostics;
@@ -108,7 +184,7 @@ int main(void) {
   if (diagnostic_stream == NULL)
     return 1;
   diagnostics_init(&diagnostics, diagnostic_stream);
-  if (!test_cfg_memory_merges(&diagnostics)) {
+  if (!test_scalar_allocation(&diagnostics) || !test_cfg_memory_merges(&diagnostics)) {
     fclose(diagnostic_stream);
     return 26;
   }

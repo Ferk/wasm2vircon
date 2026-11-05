@@ -219,11 +219,29 @@ static bool emit(Context *context, const char *format, ...) {
   }
   if (!vircon_ir_append_generated_instruction(context->program, text, context->diagnostics))
     return false;
-  if (context->fast_word_pointer_active || context->target_word_address_cached) {
+  bool linear_operation = false;
+  if (context->current_expression != NULL) {
+    switch (context->current_expression->kind) {
+    case WASM_EXPR_LOAD:
+    case WASM_EXPR_STORE:
+    case WASM_EXPR_I64_CONST_STORE:
+    case WASM_EXPR_I64_LOAD_STORE:
+    case WASM_EXPR_I64_WORD_EXTRACT:
+    case WASM_EXPR_I64_LOAD_STORE_LOCAL_TEE:
+    case WASM_EXPR_I64_PACKED_I32_STORE:
+      linear_operation = true;
+      break;
+    default:
+      break;
+    }
+  }
+  if (linear_operation || context->fast_word_pointer_active || context->target_word_address_cached) {
     VirconIrNode *node = &context->program->nodes[context->program->count - 1];
     for (size_t i = 0; i < node->operand_count; ++i)
       if (node->operands[i].kind == VIRCON_IR_OPERAND_MEMORY_REGISTER &&
-          node->operands[i].reg == VIRCON_IR_REGISTER_R13)
+          node->operands[i].reg != VIRCON_IR_REGISTER_BP &&
+          node->operands[i].reg != VIRCON_IR_REGISTER_SP &&
+          (linear_operation || node->operands[i].reg == VIRCON_IR_REGISTER_R13))
         node->operands[i].is_linear_memory = true;
   }
   return true;
@@ -417,9 +435,12 @@ static bool initialize_function_locals(Context *context, size_t local_words) {
         return false;
     return true;
   }
-  return emit(context, "  mov R11, %zu", local_words) && emit(context, "  mov R12, 0") &&
-         emit(context, "  mov R13, BP") && emit(context, "  isub R13, %zu", local_words) &&
-         emit(context, "  sets");
+  if (!emit(context, "  mov R11, %zu", local_words) || !emit(context, "  mov R12, 0") ||
+      !emit(context, "  mov R13, BP") || !emit(context, "  isub R13, %zu", local_words) ||
+      !emit(context, "  sets"))
+    return false;
+  context->program->nodes[context->program->count - 1].frame_zero_words = (uint32_t)local_words;
+  return true;
 }
 
 /* Finds the largest caller-owned argument area required by one function body.

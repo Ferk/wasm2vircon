@@ -1,6 +1,7 @@
 /* Structured V32 IR storage plus strict decoding of compiler-generated operations. */
 
 #include "vircon_ir.h"
+#include "target_layout.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1274,4 +1275,277 @@ done:
   free(live_ins);
   free(live_outs);
   free(labels);
+}
+
+/* Physical register liveness includes implicit ABI effects. R14/R15 are the
+ * hardware aliases of BP/SP and are never allocation candidates. */
+#define ALLOCATABLE_REGISTERS UINT32_C(0x3FFF)
+#define ALL_IR_REGISTERS UINT32_C(0x3FFFF)
+
+static void scalar_register_use_def(const VirconIrNode *node, uint32_t *use, uint32_t *definition) {
+  *use = *definition = 0;
+  if (node->kind != VIRCON_IR_NODE_INSTRUCTION)
+    return;
+  for (size_t i = 0; i < node->operand_count; ++i) {
+    const VirconIrOperand *operand = &node->operands[i];
+    if (operand->kind == VIRCON_IR_OPERAND_MEMORY_REGISTER)
+      *use |= UINT32_C(1) << operand->reg;
+    if (operand->kind != VIRCON_IR_OPERAND_REGISTER)
+      continue;
+    bool writes = i == 0 && opcode_writes_first_register(node->opcode);
+    if (writes)
+      *definition |= UINT32_C(1) << operand->reg;
+    if (!writes || (node->opcode != VIRCON_IR_OPCODE_MOV && node->opcode != VIRCON_IR_OPCODE_IN &&
+                    node->opcode != VIRCON_IR_OPCODE_POP))
+      *use |= UINT32_C(1) << operand->reg;
+  }
+  switch (node->opcode) {
+  case VIRCON_IR_OPCODE_CALL:
+  case VIRCON_IR_OPCODE_SETS:
+    *use = *definition = ALL_IR_REGISTERS;
+    break;
+  case VIRCON_IR_OPCODE_RET:
+    *use |= (UINT32_C(1) << VIRCON_IR_REGISTER_R0) | (UINT32_C(1) << VIRCON_IR_REGISTER_SP) |
+            (UINT32_C(1) << VIRCON_IR_REGISTER_BP);
+    break;
+  case VIRCON_IR_OPCODE_PUSH:
+  case VIRCON_IR_OPCODE_POP:
+    *use |= UINT32_C(1) << VIRCON_IR_REGISTER_SP;
+    *definition |= UINT32_C(1) << VIRCON_IR_REGISTER_SP;
+    break;
+  default:
+    break;
+  }
+}
+
+/* Unannotated indirect accesses may observe native frame storage. Constant
+ * addresses in linear RAM, runtime metadata, ROM or device memory cannot name
+ * the native stack reserved at the top of RAM. */
+static bool scalar_unknown_memory(const VirconIrOperand *operand) {
+  if (operand->kind == VIRCON_IR_OPERAND_MEMORY_ABSOLUTE)
+    return operand->immediate >= VIRCON_LINEAR_MEMORY_LIMIT && operand->immediate < VIRCON_RAM_WORDS;
+  return operand->kind == VIRCON_IR_OPERAND_MEMORY_REGISTER && !operand->is_linear_memory &&
+         operand->reg != VIRCON_IR_REGISTER_BP && operand->reg != VIRCON_IR_REGISTER_SP;
+}
+
+/* Allocate one native frame. A frame word is a mutable virtual scalar, not an
+ * SSA definition: all reaching assignments use the same allocated register.
+ * Stack words left uncolored are the spills, retaining their original loads
+ * and stores. This needs no edge copies or changes to the calling convention. */
+static void allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, size_t first, size_t end) {
+  int32_t slots[FRAME_LIVENESS_SLOT_LIMIT];
+  bool eligible[FRAME_LIVENESS_SLOT_LIMIT];
+  size_t references[FRAME_LIVENESS_SLOT_LIMIT] = {0}, slot_count = 0, count = end - first;
+  uint32_t forbidden[FRAME_LIVENESS_SLOT_LIMIT] = {0};
+  int colors[FRAME_LIVENESS_SLOT_LIMIT];
+  uint64_t *uses = NULL, *definitions = NULL, *live_ins = NULL, *live_outs = NULL, *interference = NULL;
+  uint32_t *reg_uses = NULL, *reg_definitions = NULL, *reg_ins = NULL, *reg_outs = NULL;
+  bool *unknown_reads = NULL;
+  size_t words;
+  for (size_t i = first; i < end; ++i) {
+    const VirconIrNode *node = &program->nodes[i];
+    for (size_t j = 0; j < node->operand_count; ++j) {
+      const VirconIrOperand *operand = &node->operands[j];
+      if (node->opcode == VIRCON_IR_OPCODE_MOV && j == 0 && scalar_unknown_memory(operand))
+        return; /* An unclassified writer can change any virtual frame word. */
+      int32_t slot;
+      size_t index;
+      if (!frame_slot_operand(operand, &slot) || slot >= 0)
+        continue;
+      if (!find_frame_liveness_slot(slots, slot_count, slot, &index)) {
+        if (slot_count == FRAME_LIVENESS_SLOT_LIMIT)
+          return;
+        index = slot_count++;
+        slots[index] = slot;
+        eligible[index] = true;
+        colors[index] = -1;
+      }
+      ++references[index];
+      if (node->opcode != VIRCON_IR_OPCODE_MOV || node->operand_count != 2 ||
+          (node->operands[1 - j].kind != VIRCON_IR_OPERAND_REGISTER &&
+           node->operands[1 - j].kind != VIRCON_IR_OPERAND_IMMEDIATE))
+        eligible[index] = false;
+    }
+  }
+  if (slot_count == 0)
+    return;
+  words = (slot_count + 63u) / 64u;
+  if (count > (16u * 1024u * 1024u) / sizeof(uint64_t) / words)
+    return;
+  uses = calloc(count * words, sizeof(uint64_t));
+  definitions = calloc(count * words, sizeof(uint64_t));
+  live_ins = calloc(count * words, sizeof(uint64_t));
+  live_outs = calloc(count * words, sizeof(uint64_t));
+  interference = calloc(slot_count * words, sizeof(uint64_t));
+  reg_uses = calloc(count, sizeof(uint32_t));
+  reg_definitions = calloc(count, sizeof(uint32_t));
+  reg_ins = calloc(count, sizeof(uint32_t));
+  reg_outs = calloc(count, sizeof(uint32_t));
+  unknown_reads = calloc(count, sizeof(bool));
+  if (uses == NULL || definitions == NULL || live_ins == NULL || live_outs == NULL || interference == NULL ||
+      reg_uses == NULL || reg_definitions == NULL || reg_ins == NULL || reg_outs == NULL || unknown_reads == NULL)
+    goto done;
+  for (size_t i = 0; i < count; ++i) {
+    const VirconIrNode *node = &program->nodes[first + i];
+    scalar_register_use_def(node, &reg_uses[i], &reg_definitions[i]);
+    for (size_t j = 0; j < node->operand_count; ++j) {
+      const VirconIrOperand *operand = &node->operands[j];
+      int32_t slot;
+      size_t index;
+      if (scalar_unknown_memory(operand))
+        unknown_reads[i] = true;
+      if (frame_slot_operand(operand, &slot) && find_frame_liveness_slot(slots, slot_count, slot, &index)) {
+        FrameLivenessSet set = {.words = (node->opcode == VIRCON_IR_OPCODE_MOV && j == 0
+            ? definitions : uses) + i * words};
+        frame_liveness_set(set, index);
+      }
+    }
+    if (node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_SETS &&
+        node->frame_zero_words != 0) {
+      for (size_t index = 0; index < slot_count; ++index)
+        if (slots[index] < 0 && -(int64_t)slots[index] <= node->frame_zero_words) {
+          /* These locals receive their zero through memory, so keep them in
+           * memory. Independently defined temporaries can still be colored. */
+          eligible[index] = false;
+          frame_liveness_set((FrameLivenessSet){.words = definitions + i * words}, index);
+        }
+    } else if (unknown_reads[i] ||
+               (node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_SETS)) {
+      for (size_t word = 0; word < words; ++word)
+        uses[i * words + word] = UINT64_MAX;
+      reg_uses[i] = reg_definitions[i] = ALL_IR_REGISTERS;
+    }
+  }
+  bool changed;
+  do {
+    changed = false;
+    for (size_t cursor = count; cursor != 0; --cursor) {
+      size_t i = cursor - 1, global = first + i;
+      const VirconIrNode *node = &program->nodes[global];
+      bool indirect = node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_JMP &&
+                      node->operand_count == 1 && node->operands[0].kind != VIRCON_IR_OPERAND_SYMBOL;
+      uint32_t reg_out = indirect ? ALL_IR_REGISTERS : 0;
+      for (size_t word = 0; word < words; ++word)
+        live_outs[i * words + word] = indirect ? UINT64_MAX : 0;
+      for (size_t edge = 0; edge < cfg->successor_counts[global]; ++edge) {
+        size_t target = cfg->successors[global][edge];
+        if (target < first || target >= end)
+          continue; /* Traps and exits cannot return to this frame. */
+        target -= first;
+        reg_out |= reg_ins[target];
+        for (size_t word = 0; word < words; ++word)
+          live_outs[i * words + word] |= live_ins[target * words + word];
+      }
+      uint32_t reg_in = reg_uses[i] | (reg_out & ~reg_definitions[i]);
+      changed |= reg_ins[i] != reg_in;
+      reg_ins[i] = reg_in;
+      reg_outs[i] = reg_out;
+      for (size_t word = 0; word < words; ++word) {
+        size_t index = i * words + word;
+        uint64_t in = uses[index] | (live_outs[index] & ~definitions[index]);
+        changed |= live_ins[index] != in;
+        live_ins[index] = in;
+      }
+    }
+  } while (changed);
+  for (size_t i = 0; i < slot_count; ++i)
+    if (frame_liveness_contains((FrameLivenessSet){.words = live_ins}, i))
+      eligible[i] = false; /* Incoming/uninitialized storage has no register definition. */
+  for (size_t node = 0; node < count; ++node) {
+    FrameLivenessSet in = {.words = live_ins + node * words};
+    FrameLivenessSet out = {.words = live_outs + node * words};
+    FrameLivenessSet definition = {.words = definitions + node * words};
+    for (size_t i = 0; i < slot_count; ++i) {
+      bool live_in = frame_liveness_contains(in, i), live_out = frame_liveness_contains(out, i);
+      bool defined = frame_liveness_contains(definition, i);
+      if (live_in)
+        forbidden[i] |= reg_ins[node];
+      if (live_out)
+        forbidden[i] |= reg_outs[node] | reg_definitions[node];
+      if (defined)
+        forbidden[i] |= reg_outs[node] | reg_definitions[node];
+      FrameLivenessSet neighbors = {.words = interference + i * words};
+      for (size_t j = 0; j < slot_count; ++j)
+        if (i != j && ((live_in && frame_liveness_contains(in, j)) ||
+                       ((live_out || defined) && frame_liveness_contains(out, j)))) {
+          frame_liveness_set(neighbors, j);
+          frame_liveness_set((FrameLivenessSet){.words = interference + j * words}, i);
+        }
+    }
+  }
+  /* Greedy coloring favors frequently accessed scalars. Existing machine
+   * registers are precolored interference constraints, including the reserved
+   * loop registers. Uncolored scalars retain their existing frame spill slots. */
+  for (size_t step = 0; step < slot_count; ++step) {
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < slot_count; ++i)
+      if (eligible[i] && (best == SIZE_MAX || references[i] > references[best]))
+        best = i;
+    if (best == SIZE_MAX)
+      break;
+    eligible[best] = false;
+    uint32_t unavailable = forbidden[best];
+    for (size_t i = 0; i < slot_count; ++i)
+      if (colors[i] >= 0 && frame_liveness_contains(
+          (FrameLivenessSet){.words = interference + best * words}, i))
+        unavailable |= UINT32_C(1) << colors[i];
+    for (int reg = VIRCON_IR_REGISTER_R8; reg >= VIRCON_IR_REGISTER_R0; --reg)
+      if ((unavailable & (UINT32_C(1) << reg)) == 0) { colors[best] = reg; break; }
+    if (colors[best] < 0)
+      for (int reg = VIRCON_IR_REGISTER_R9; reg <= VIRCON_IR_REGISTER_R13; ++reg)
+        if ((ALLOCATABLE_REGISTERS & ~unavailable & (UINT32_C(1) << reg)) != 0) {
+          colors[best] = reg;
+          break;
+        }
+  }
+  for (size_t i = first; i < end; ++i) {
+    VirconIrNode *node = &program->nodes[i];
+    for (size_t j = 0; j < node->operand_count; ++j) {
+      VirconIrOperand *operand = &node->operands[j];
+      int32_t slot;
+      size_t index;
+      if (frame_slot_operand(operand, &slot) && find_frame_liveness_slot(slots, slot_count, slot, &index) &&
+          colors[index] >= 0) {
+        memset(operand, 0, sizeof(*operand));
+        operand->kind = VIRCON_IR_OPERAND_REGISTER;
+        operand->reg = (VirconIrRegister)colors[index];
+      }
+    }
+  }
+done:
+  free(uses);
+  free(definitions);
+  free(live_ins);
+  free(live_outs);
+  free(interference);
+  free(reg_uses);
+  free(reg_definitions);
+  free(reg_ins);
+  free(reg_outs);
+  free(unknown_reads);
+}
+
+/* Compiler frames have an explicit PUSH BP prologue and one shared RET.
+ * Analyze each invocation independently so unrelated functions' BP-relative
+ * words never become the same virtual scalar. */
+void vircon_ir_allocate_scalars(VirconIrProgram *program) {
+  IrCfg cfg;
+  if (!build_ir_cfg(program, &cfg))
+    return;
+  for (size_t i = 0; i < program->count; ++i) {
+    const VirconIrNode *node = &program->nodes[i];
+    if (node->kind != VIRCON_IR_NODE_INSTRUCTION || node->opcode != VIRCON_IR_OPCODE_PUSH ||
+        node->operand_count != 1 || node->operands[0].kind != VIRCON_IR_OPERAND_REGISTER ||
+        node->operands[0].reg != VIRCON_IR_REGISTER_BP)
+      continue;
+    size_t end = i + 1;
+    while (end < program->count && !(program->nodes[end].kind == VIRCON_IR_NODE_INSTRUCTION &&
+                                    program->nodes[end].opcode == VIRCON_IR_OPCODE_RET))
+      ++end;
+    if (end == program->count)
+      break;
+    allocate_scalar_frame(program, &cfg, i, end + 1);
+    i = end;
+  }
+  dispose_ir_cfg(&cfg);
 }
