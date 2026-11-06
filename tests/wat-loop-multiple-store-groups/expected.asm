@@ -1,0 +1,6 @@
+__wasm_loop_fast_
+__wasm_loop_checked_
+__wasm_loop_bound_disjoint_
+__wasm_loop_store_candidate_
+idiv R5, 16
+idiv R5, 12

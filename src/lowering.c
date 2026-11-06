@@ -83,6 +83,14 @@ typedef struct ScaledPointer {
   uint32_t index_local, base_local, scale, offset;
   uint32_t tee_local, tee_offset;
 } ScaledPointer;
+#define LOOP_STORE_RANGE_LIMIT 32u
+/* One actual write within a repeated record. Keeping fields separate retains
+ * the holes between writes; a bounding envelope alone would lose those gaps. */
+typedef struct LoopStoreRange {
+  bool scaled;
+  uint32_t base_local, stride, offset, width;
+} LoopStoreRange;
+
 /* One guarded affine loop. The fast copy may omit checks only for
  * byte ranges covered by [minimum_offset, maximum_end). */
 typedef struct LoopFastPath {
@@ -102,7 +110,8 @@ typedef struct LoopFastPath {
   LoopBoundKind bound_kind;
   uint32_t bound_value;
   bool scaled_index;
-  bool guard_bound_disjoint;
+  LoopStoreRange stores[LOOP_STORE_RANGE_LIMIT];
+  size_t store_count;
   uint32_t scaled_base_local;
   /* The version guard has already loaded this stable memory bound into R10.
    * The checked fallback may reuse it only when all loop calls are audited as
@@ -1160,11 +1169,11 @@ static bool emit_i32_extend_s(Context *context, unsigned bits);
 
 /* One syntactically affine load group discovered while inspecting a loop. */
 typedef struct LoopAccessGroup {
-  uint32_t base_local, minimum_offset, maximum_end, access_count, store_count;
+  uint32_t base_local, minimum_offset, maximum_end, access_count;
   bool all_word_aligned;
 } LoopAccessGroup;
 typedef struct ScaledAccessGroup {
-  uint32_t base_local, scale, minimum_offset, maximum_end, access_count, store_count;
+  uint32_t base_local, scale, minimum_offset, maximum_end, access_count;
   bool all_word_aligned;
 } ScaledAccessGroup;
 
@@ -1204,7 +1213,9 @@ typedef struct LoopScan {
   size_t scaled_group_count;
   bool rejected;
   bool has_store;
-  uint32_t stores_needing_bound_guard;
+  LoopStoreRange stores[LOOP_STORE_RANGE_LIMIT];
+  size_t store_count;
+  bool unhandled_store;
   bool has_linear_memory_clobbering_import;
   bool has_backedge;
   const WasmExpr *unconditional_backedge;
@@ -1680,8 +1691,6 @@ static void record_scaled_loop_access(LoopScan *scan, const WasmExpr *expression
   if (expression->bytes != 4 || (start & 3u) != 0)
     group->all_word_aligned = false;
   ++group->access_count;
-  if (expression->kind == WASM_EXPR_STORE)
-    ++group->store_count;
 }
 
 /* Adds one direct affine load/store to a bounded set of candidate base locals. */
@@ -1724,8 +1733,53 @@ static void record_loop_access(LoopScan *scan, const WasmExpr *expression) {
   if (expression->bytes != 4 || (start & 3u) != 0)
     group->all_word_aligned = false;
   ++group->access_count;
-  if (expression->kind == WASM_EXPR_STORE)
-    ++group->store_count;
+}
+
+/* Collect writes before lowering loses the source-level induction identities.
+ * Each descriptor must later prove its own nonwrapping span and disjointness.
+ * A store after an induction update is deliberately excluded from this model. */
+static void record_loop_store(LoopScan *scan, const WasmExpr *expression) {
+  const WasmExpr *pointer = expression->children[0];
+  LoopStoreRange store = {.width = expression->bytes};
+  ScaledPointer scaled = {0};
+  uint32_t local, offset;
+  if (pointer->kind == WASM_EXPR_I32_CONST) {
+    uint64_t address = (uint64_t)(uint32_t)pointer->i32_value + expression->offset;
+    if (address + expression->bytes > scan->bound_value &&
+        address < (uint64_t)scan->bound_value + 4u)
+      scan->unhandled_store = true;
+    return;
+  }
+  if (scan->scaled_index_update != NULL &&
+      parse_scaled_pointer(scan->context, pointer, scan->counter_local, scan->scaled_aliases, &scaled)) {
+    store.scaled = true;
+    store.base_local = scaled.base_local;
+    store.stride = scaled.scale;
+    offset = scaled.offset;
+    if (scan->assignment_counts[scan->counter_local] != 0)
+      goto unhandled;
+  } else if (parse_aliased_affine(pointer, scan->affine_aliases, scan->local_count, &local, &offset)) {
+    store.base_local = local;
+    if (local >= scan->local_count || scan->assignment_counts[local] != 0)
+      goto unhandled;
+  } else {
+    goto unhandled;
+  }
+  if ((uint64_t)offset + expression->offset + store.width > scan->context->memory_bytes)
+    goto unhandled;
+  store.offset = offset + expression->offset;
+  for (size_t i = 0; i < scan->store_count; ++i) {
+    const LoopStoreRange *other = &scan->stores[i];
+    if (other->scaled == store.scaled && other->base_local == store.base_local &&
+        other->stride == store.stride && other->offset == store.offset && other->width == store.width)
+      return;
+  }
+  if (scan->store_count == LOOP_STORE_RANGE_LIMIT)
+    goto unhandled;
+  scan->stores[scan->store_count++] = store;
+  return;
+unhandled:
+  scan->unhandled_store = true;
 }
 
 /* Walks one loop body without interpreting arbitrary control flow. Rejection
@@ -1790,15 +1844,10 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
     record_loop_access(scan, expression);
     if (expression->kind == WASM_EXPR_STORE) {
       scan->has_store = true;
-      const WasmExpr *pointer = expression->children[0];
-      uint64_t address = pointer->kind == WASM_EXPR_I32_CONST
-          ? (uint64_t)(uint32_t)pointer->i32_value + expression->offset : UINT64_MAX;
-      /* Constant stores outside the four-byte bound cannot change its value.
-       * All remaining stores must belong to the guarded affine group. */
-      if (pointer->kind != WASM_EXPR_I32_CONST ||
-          !(address + expression->bytes <= scan->bound_value ||
-            address >= (uint64_t)scan->bound_value + 4u))
-        ++scan->stores_needing_bound_guard;
+      if (scan->bound_kind == LOOP_BOUND_ALIGNED_MEMORY)
+        record_loop_store(scan, expression);
+      else if (scan->bound_kind == LOOP_BOUND_NONE && scan->trip_kind != LOOP_TRIP_COUNTDOWN)
+        scan->unhandled_store = true;
     }
   }
   if (expression->kind == WASM_EXPR_LOCAL_SET && expression->index < scan->local_count) {
@@ -2121,10 +2170,6 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
   }
   if (!plan.valid && best != SIZE_MAX) {
     const LoopAccessGroup *group = &scan.groups[best];
-    if (scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY &&
-        scan.stores_needing_bound_guard != group->store_count)
-      goto done;
-    plan.guard_bound_disjoint = scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY && group->store_count != 0;
     plan.valid = true;
     plan.base_local = group->base_local;
     plan.counter_local = scan.counter_local;
@@ -2163,10 +2208,6 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
     }
     if (best != SIZE_MAX) {
       const ScaledAccessGroup *group = &scan.scaled_groups[best];
-      if (scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY &&
-          scan.stores_needing_bound_guard != group->store_count)
-        goto done;
-      plan.guard_bound_disjoint = scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY && group->store_count != 0;
       plan.promote_loop_locals = scan.register_promotion_safe;
       plan.valid = true;
       plan.scaled_index = true;
@@ -2185,6 +2226,32 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
           !scan.has_store && !scan.has_linear_memory_clobbering_import;
     }
   }
+  if (plan.valid && scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY) {
+    if (scan.unhandled_store) {
+      plan.valid = false;
+      goto done;
+    }
+    for (index = 0; index < scan.store_count; ++index) {
+      LoopStoreRange store = scan.stores[index];
+      if (store.scaled) {
+        if (store.base_local != UINT32_MAX &&
+            (store.base_local >= scan.local_count || scan.assignment_counts[store.base_local] != 0)) {
+          plan.valid = false;
+          goto done;
+        }
+      } else if (scan.assignment_counts[store.base_local] == 0) {
+        store.stride = 0; /* The same invariant word is written repeatedly. */
+      } else if (scan.assignment_counts[store.base_local] == 1 &&
+                 scan.stride_assignments[store.base_local]) {
+        store.stride = scan.strides[store.base_local];
+      } else {
+        plan.valid = false;
+        goto done;
+      }
+      plan.stores[plan.store_count++] = store;
+    }
+  }
+
 done:
   free(scan.assignment_counts);
   free(scan.strides);
@@ -2208,6 +2275,73 @@ static bool emit_loop_bound(Context *context, const LoopFastPath *plan, int reg)
     break;
   }
   return false;
+}
+
+/* Prove one store recurrence cannot touch the bound word. R7 is the number
+ * of advances, R8 preserves the primary pointer origin, and R10 is the bound.
+ * The guard never traps or writes Wasm state; any uncertainty selects the
+ * original checked loop, including its original memory-bound reloads. */
+static bool emit_store_disjoint_guard(Context *context, const LoopFastPath *plan,
+                                       const LoopStoreRange *store, const char *checked_label) {
+  char disjoint[64], within_iterations[64];
+  uint32_t end = store->offset + store->width;
+  if (!fresh_label(context, "loop_bound_disjoint", disjoint, sizeof(disjoint)))
+    return false;
+  if (store->base_local == UINT32_MAX) {
+    if (!emit(context, "  mov R2, 0"))
+      return false;
+  } else if (!load_slot(context, 2, local_slot(context->function, store->base_local))) {
+    return false;
+  }
+  /* Prove the entire recurrence nonwrapping before computing either its
+   * initial scaled address or its last write. This also preserves trap order
+   * when a later write would exceed memory: the checked loop must run first. */
+  if (context->memory_can_grow) {
+    if (!emit(context, "  mov R4, [%u]", VIRCON_WASM_MEMORY_PAGES_WORD) ||
+        !emit(context, "  imul R4, 65536") || !emit(context, "  isub R4, %u", end))
+      return false;
+  } else if (!emit(context, "  mov R4, %u", context->memory_bytes - end)) {
+    return false;
+  }
+  if (!emit(context, "  mov R1, R2") || !emit(context, "  ilt R1, 0") ||
+      !emit(context, "  jt R1, %s", checked_label) || !emit(context, "  mov R1, R2") ||
+      !emit(context, "  igt R1, R4") || !emit(context, "  jt R1, %s", checked_label))
+    return false;
+  if (store->stride != 0) {
+    if (!emit(context, "  isub R4, R2") || !emit(context, "  idiv R4, %u", store->stride) ||
+        !emit(context, "  mov R1, %s", store->scaled ? "R10" : "R7") ||
+        (store->scaled && !emit(context, "  isub R1, 1")) ||
+        !emit(context, "  igt R1, R4") || !emit(context, "  jt R1, %s", checked_label))
+      return false;
+    if (store->scaled &&
+        (!load_slot(context, 1, local_slot(context->function, plan->counter_local)) ||
+         !emit(context, "  imul R1, %u", store->stride) || !emit(context, "  iadd R2, R1")))
+      return false;
+  }
+  if ((store->offset != 0 && !emit(context, "  iadd R2, %u", store->offset)) ||
+      !emit(context, "  mov R1, R2") || !emit(context, "  ige R1, %u", plan->bound_value + 4u) ||
+      !emit(context, "  jt R1, %s", disjoint) || !emit(context, "  mov R6, R7") ||
+      !emit(context, "  imul R6, %u", store->stride) || !emit(context, "  iadd R6, R2") ||
+      !emit(context, "  iadd R6, %u", store->width) || !emit(context, "  ile R6, %u", plan->bound_value) ||
+      !emit(context, "  jt R6, %s", disjoint))
+    return false;
+  if (store->width >= store->stride) {
+    /* Repeated intervals overlap or touch: the envelope has no holes. This
+     * includes stride zero, where every iteration writes the same interval. */
+    return emit(context, "  jmp %s", checked_label) && emit_label(context, disjoint);
+  }
+  /* The envelope crosses the count, but individual writes may miss it. Find
+   * the last candidate starting at or before the bound's final byte, clamp it
+   * to the actual iteration range, and compare that write's exclusive end.
+   * If it ends before the count, all earlier writes also miss the count. */
+  return fresh_label(context, "loop_store_candidate", within_iterations, sizeof(within_iterations)) &&
+      emit(context, "  mov R5, %u", plan->bound_value + 3u) && emit(context, "  isub R5, R2") &&
+      emit(context, "  idiv R5, %u", store->stride) && emit(context, "  mov R1, R5") &&
+      emit(context, "  igt R1, R7") && emit(context, "  jf R1, %s", within_iterations) &&
+      emit(context, "  mov R5, R7") && emit_label(context, within_iterations) &&
+      emit(context, "  imul R5, %u", store->stride) && emit(context, "  iadd R5, R2") &&
+      emit(context, "  iadd R5, %u", store->width) && emit(context, "  igt R5, %u", plan->bound_value) &&
+      emit(context, "  jt R5, %s", checked_label) && emit_label(context, disjoint);
 }
 
 /* Emits a non-trapping loop-version guard. Failure selects the original
@@ -2283,25 +2417,19 @@ static bool emit_loop_fast_guard(Context *context, const LoopFastPath *plan, con
       return false;
   } else if (!emit(context, "  isub R4, R2") || !emit(context, "  idiv R4, %u", plan->stride) ||
              !emit(context, "  isub R3, 1") ||
-             (plan->guard_bound_disjoint && !emit(context, "  mov R1, R3")) ||
-             !emit(context, "  igt R%d, R4", plan->guard_bound_disjoint ? 1 : 3) ||
-             !emit(context, "  jt R%d, %s", plan->guard_bound_disjoint ? 1 : 3, checked_label))
+             !emit(context, "  igt R3, R4") || !emit(context, "  jt R3, %s", checked_label))
     return false;
-  if (plan->guard_bound_disjoint) {
-    char disjoint[64];
-    /* R3 is the number of advances (legacy) or iterations (scaled). The
-     * preceding span proof makes these signed calculations nonwrapping.
-     * Accept only envelopes completely before or after the bound word. */
-    if (!fresh_label(context, "loop_bound_disjoint", disjoint, sizeof(disjoint)) ||
-        !emit(context, "  mov R1, R2") ||
-        (plan->minimum_offset != 0 && !emit(context, "  iadd R1, %u", plan->minimum_offset)) ||
-        !emit(context, "  ige R1, %u", plan->bound_value + 4u) ||
-        !emit(context, "  jt R1, %s", disjoint) ||
-        (plan->scaled_index && !emit(context, "  isub R3, 1")) ||
-        !emit(context, "  imul R3, %u", plan->stride) || !emit(context, "  iadd R3, R2") ||
-        !emit(context, "  iadd R3, %u", plan->maximum_end) ||
-        !emit(context, "  igt R3, %u", plan->bound_value) ||
-        !emit(context, "  jt R3, %s", checked_label) || !emit_label(context, disjoint))
+  if (plan->store_count != 0) {
+    /* Preserve the primary native-pointer origin while independent store
+     * patterns use the guard's scratch registers. No loop state is mutated. */
+    if (!emit(context, "  mov R8, R2") || !emit(context, "  mov R7, R10") ||
+        !load_slot(context, 1, counter_slot) || !emit(context, "  isub R7, R1") ||
+        !emit(context, "  isub R7, 1"))
+      return false;
+    for (size_t i = 0; i < plan->store_count; ++i)
+      if (!emit_store_disjoint_guard(context, plan, &plan->stores[i], checked_label))
+        return false;
+    if (!emit(context, "  mov R2, R8"))
       return false;
   }
   return true;

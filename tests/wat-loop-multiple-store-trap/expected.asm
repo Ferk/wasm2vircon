@@ -1,0 +1,3 @@
+__wasm_loop_fast_
+__wasm_loop_bound_disjoint_
+__wasm_loop_checked_
