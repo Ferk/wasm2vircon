@@ -255,6 +255,15 @@ if(BUILD_TESTING)
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli-inspection-test.cmake
   )
 
+  add_test(
+    NAME wasm2vircon-optimization-remarks
+    COMMAND ${CMAKE_COMMAND}
+      -DTOOL=$<TARGET_FILE:wasm2vircon>
+      -DWASM_AS=${WASM_AS_EXECUTABLE}
+      -DTESTS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/optimization-remarks-test.cmake
+  )
+
   # Read one metadata field while configuring individual CTest cases. The
   # execution runners remain responsible for full metadata validation.
   function(wasm2vircon_test_metadata metadata_file key output_variable)

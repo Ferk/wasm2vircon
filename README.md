@@ -77,6 +77,17 @@ Unstripped frontend Wasm is accepted even when the installed Binaryen cannot
 decode its DWARF directly. See [WebAssembly DWARF input](docs/dwarf.md) for the
 supported line-table forms and current debugger-mapping limitations.
 
+To inspect lowering decisions while generating a cartridge's assembly:
+
+```sh
+wasm2vircon build/game.wasm --optimization-remarks -o build/game.asm 2> build/optimization.log
+```
+
+Remarks describe accepted and rejected loops, native word pointers, promoted
+loop locals, independent store guards, direct condition rewrites and proven
+safe float conversions. They go to stderr and do not change assembly. An
+accepted loop still has runtime guards and can execute its checked fallback.
+
 ## Build wasm2vircon from source
 
 ### Prerequisites

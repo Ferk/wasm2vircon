@@ -95,6 +95,7 @@ typedef struct LoopStoreRange {
  * byte ranges covered by [minimum_offset, maximum_end). */
 typedef struct LoopFastPath {
   bool valid;
+  const char *rejection_reason;
   bool use_word_pointer;
   bool promote_loop_locals;
   bool needs_alignment_guard;
@@ -142,6 +143,8 @@ typedef struct Context {
   const WasmFunction *function;
   VirconIrProgram *program;
   Diagnostics *diagnostics;
+  bool optimization_remarks;
+  size_t direct_conditions, safe_conversions;
   Target *targets;
   size_t target_count, target_capacity;
   JumpTable *jump_tables;
@@ -1220,6 +1223,7 @@ typedef struct LoopScan {
   ScaledAccessGroup scaled_groups[LOOP_ACCESS_GROUP_LIMIT];
   size_t scaled_group_count;
   bool rejected;
+  const char *rejection_reason;
   bool has_store;
   LoopStoreRange stores[LOOP_STORE_RANGE_LIMIT];
   size_t store_count;
@@ -1798,6 +1802,7 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
   if (scan->rejected)
     return;
   if (expression->kind == WASM_EXPR_LOOP) {
+    scan->rejection_reason = "nested loop";
     scan->rejected = true;
     return;
   }
@@ -1805,10 +1810,12 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
       expression->kind == WASM_EXPR_I64_LOAD_STORE_LOCAL_TEE ||
       expression->kind == WASM_EXPR_I64_PACKED_I32_STORE || expression->kind == WASM_EXPR_MEMORY_COPY ||
       expression->kind == WASM_EXPR_MEMORY_FILL || expression->kind == WASM_EXPR_MEMORY_GROW) {
+    scan->rejection_reason = "memory growth, bulk memory, or aggregate store";
     scan->rejected = true;
     return;
   }
   if (expression->kind == WASM_EXPR_CALL_INDIRECT) {
+    scan->rejection_reason = "indirect call";
     scan->rejected = true;
     return;
   }
@@ -1825,6 +1832,7 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
   if (expression->kind == WASM_EXPR_CALL) {
     const WasmFunction *callee = wasm_module_find_function(scan->context->validated->module, expression->name);
     if (callee == NULL || !callee->is_import) {
+      scan->rejection_reason = "defined or unresolved call";
       scan->rejected = true;
       return;
     }
@@ -1838,6 +1846,7 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
     if (expression->kind == WASM_EXPR_BR ||
         (expression->name != NULL && strcmp(expression->name, scan->loop_name) == 0)) {
       if (expression != scan->unconditional_backedge) {
+        scan->rejection_reason = "noncanonical or extra backedge";
         scan->rejected = true;
         return;
       }
@@ -1889,6 +1898,7 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
     size_t bytes = scan->local_count * sizeof(ScaledPointer);
     ScaledPointer *entry = malloc(bytes == 0 ? 1 : 2 * bytes);
     if (entry == NULL) {
+      scan->rejection_reason = "analysis allocation failed";
       scan->rejected = true;
       return;
     }
@@ -2071,7 +2081,7 @@ fail_released:
 
 /* Builds the narrow affine-loop plan used by the guarded fast/checked copies. */
 static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExpr *loop) {
-  LoopFastPath plan = {0};
+  LoopFastPath plan = {.rejection_reason = "no eligible affine access group: stride, origin, alignment, or span"};
   LoopScan scan = {.context = context, .loop_name = loop->name, .register_promotion_safe = true};
   size_t index, best = SIZE_MAX;
 
@@ -2096,18 +2106,30 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
       !parse_exit_countdown_backedge(&scan, loop->children[0]))
     parse_trailing_counted_backedge(&scan, loop->children[0]);
   scan_versionable_loop(&scan, loop->children[0]);
-  if (scan.rejected || !scan.has_backedge || scan.counter_local >= scan.local_count ||
-      scan.assignment_counts[scan.counter_local] != 1)
+  if (scan.rejected) {
+    plan.rejection_reason = scan.rejection_reason != NULL ? scan.rejection_reason : "unsupported control flow";
     goto done;
+  }
+  if (!scan.has_backedge) {
+    plan.rejection_reason = "no supported counted backedge";
+    goto done;
+  }
+  if (scan.counter_local >= scan.local_count || scan.assignment_counts[scan.counter_local] != 1) {
+    plan.rejection_reason = "counter is not updated exactly once";
+    goto done;
+  }
   /* Unclassified imports block hoisting a memory bound. Wasm stores are
    * handled below: each must be statically disjoint or covered by the chosen
    * affine group's runtime envelope guard. */
-  if (scan.has_linear_memory_clobbering_import &&
-      scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY)
+  if (scan.has_linear_memory_clobbering_import && scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY) {
+    plan.rejection_reason = "memory-loaded limit may be modified by an unaudited import";
     goto done;
+  }
   if (scan.bound_kind == LOOP_BOUND_LOCAL &&
-      (scan.bound_value >= scan.local_count || scan.assignment_counts[scan.bound_value] != 0))
+      (scan.bound_value >= scan.local_count || scan.assignment_counts[scan.bound_value] != 0)) {
+    plan.rejection_reason = "loop-limit local is assigned";
     goto done;
+  }
   for (index = 0; index < scan.group_count; ++index) {
     const LoopAccessGroup *group = &scan.groups[index];
     if (group->access_count < 2 || group->base_local >= scan.local_count ||
@@ -2236,6 +2258,7 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
   }
   if (plan.valid && scan.bound_kind == LOOP_BOUND_ALIGNED_MEMORY) {
     if (scan.unhandled_store) {
+      plan.rejection_reason = "store lacks a supported disjointness proof or exceeds the pattern limit";
       plan.valid = false;
       goto done;
     }
@@ -2244,6 +2267,7 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
       if (store.scaled) {
         if (store.base_local != UINT32_MAX &&
             (store.base_local >= scan.local_count || scan.assignment_counts[store.base_local] != 0)) {
+          plan.rejection_reason = "scaled store origin is modified";
           plan.valid = false;
           goto done;
         }
@@ -2253,6 +2277,7 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
                  scan.stride_assignments[store.base_local]) {
         store.stride = scan.strides[store.base_local];
       } else {
+        plan.rejection_reason = "store base lacks a supported positive recurrence";
         plan.valid = false;
         goto done;
       }
@@ -2646,14 +2671,17 @@ static bool lower_condition_branch(Context *context, const WasmExpr *expression,
                                     const char *target, bool when_true) {
   if (expression->kind == WASM_EXPR_I32_CONST)
     return (expression->i32_value != 0) != when_true || emit(context, "  jmp %s", target);
-  if (expression->kind == WASM_EXPR_UNARY && expression->unary_op == WASM_UNARY_EQZ)
+  if (expression->kind == WASM_EXPR_UNARY && expression->unary_op == WASM_UNARY_EQZ) {
+    ++context->direct_conditions;
     return lower_condition_branch(context, expression->children[0], target, !when_true);
+  }
   if (expression->kind == WASM_EXPR_BINARY &&
       (expression->binary_op == WASM_BINARY_EQ || expression->binary_op == WASM_BINARY_NE) &&
       expression->children[1]->kind == WASM_EXPR_I32_CONST && expression->children[1]->i32_value == 0)
     return lower_condition_branch(context, expression->children[0], target,
         expression->binary_op == WASM_BINARY_EQ ? !when_true : when_true);
   if (expression->kind == WASM_EXPR_IF && expression->child_count == 3) {
+    ++context->direct_conditions;
     for (size_t arm = 1; arm <= 2; ++arm) {
       const WasmExpr *constant = expression->children[arm];
       if (constant->kind != WASM_EXPR_I32_CONST)
@@ -5403,6 +5431,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     } else if ((expression->unary_op == WASM_UNARY_TRUNC_F32_TO_I32 ||
                 expression->unary_op == WASM_UNARY_TRUNC_SAT_F32_TO_I32) &&
                float_range_fits_i32(conversion_range)) {
+      ++context->safe_conversions;
       if (!emit(context, "  cfi R1"))
         return false;
     } else if (expression->unary_op == WASM_UNARY_TRUNC_F32_TO_I32) {
@@ -5620,6 +5649,21 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
   case WASM_EXPR_LOOP:
     {
     LoopFastPath fast_path = analyze_loop_fast_path(context, expression);
+    if (context->optimization_remarks) {
+      const char *name = context->function->diagnostic_name != NULL
+          ? context->function->diagnostic_name : context->function->name;
+      if (fast_path.valid)
+        diagnostics_note(context->diagnostics,
+            "optimization: function '%s', loop '%s': accepted %s; word-pointer=%s, byte-span=[%u,%u), "
+            "stride=%u, loop-locals=%s, store-guards=%zu; checked fallback retained",
+            name, expression->name != NULL ? expression->name : "unnamed",
+            fast_path.scaled_index ? "scaled-index" : "striding",
+            fast_path.use_word_pointer ? "R13" : "none", fast_path.minimum_offset, fast_path.maximum_end,
+            fast_path.stride, fast_path.promote_loop_locals ? "promoted" : "frame", fast_path.store_count);
+      else
+        diagnostics_note(context->diagnostics, "optimization: function '%s', loop '%s': rejected: %s", name,
+            expression->name != NULL ? expression->name : "unnamed", fast_path.rejection_reason);
+    }
     if (fast_path.valid)
       return lower_versioned_loop(context, expression, &fast_path, value);
     if (!fresh_label(context, "loop", label, sizeof(label)) ||
@@ -5749,7 +5793,8 @@ static bool initialize_data(const ValidatedModule *validated, Context *context) 
 
 /* Emits one reachable Wasm function and its compiler-defined frame. */
 static bool lower_function(const ValidatedModule *validated, const WasmFunction *function, VirconIrProgram *program,
-                           Diagnostics *diagnostics, uint32_t memory_bytes, bool memory_can_grow) {
+                           Diagnostics *diagnostics, uint32_t memory_bytes, bool memory_can_grow,
+                           const LoweringOptions *options) {
   Context context = {0};
   Value result = {0};
   char label[64];
@@ -5760,6 +5805,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   context.function = function;
   context.program = program;
   context.diagnostics = diagnostics;
+  context.optimization_remarks = options != NULL && options->optimization_remarks;
   context.memory_bytes = memory_bytes;
   context.memory_can_grow = memory_can_grow;
   context.preferred_result_register = -1;
@@ -5806,6 +5852,10 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   if (!emit_label(&context, context.return_label) || !emit(&context, "  mov SP, BP") || !emit(&context, "  pop BP") ||
       !emit(&context, "  ret") || !emit_jump_tables(&context))
     goto done;
+  if (context.optimization_remarks && (context.direct_conditions != 0 || context.safe_conversions != 0))
+    diagnostics_note(diagnostics, "optimization: function '%s': direct-condition rewrites=%zu, safe CFI conversions=%zu",
+        function->diagnostic_name != NULL ? function->diagnostic_name : function->name,
+        context.direct_conditions, context.safe_conversions);
   success = true;
 done:
   if (!success && diagnostics->errors == errors_before) {
@@ -5856,7 +5906,8 @@ done:
 }
 
 /* Emits startup, shared helpers, and all reachable functions into V32 IR. */
-bool lower_module_to_vircon_ir(const ValidatedModule *validated, VirconIrProgram *program, Diagnostics *diagnostics) {
+bool lower_module_to_vircon_ir(const ValidatedModule *validated, VirconIrProgram *program,
+                                const LoweringOptions *options, Diagnostics *diagnostics) {
   Context startup = {0};
   uint32_t memory_bytes = validated->module->memory_initial_pages * 65536u;
   size_t index;
@@ -5898,7 +5949,7 @@ bool lower_module_to_vircon_ir(const ValidatedModule *validated, VirconIrProgram
         expression_uses_kind(function->body, WASM_EXPR_MEMORY_FILL))
       needs_memory_fill = true;
     if (validated->reachable[index] && !function->is_import &&
-        !lower_function(validated, function, program, diagnostics, memory_bytes, memory_can_grow))
+        !lower_function(validated, function, program, diagnostics, memory_bytes, memory_can_grow, options))
       return false;
   }
   if (needs_unsigned_division && !emit_unsigned_division_helper(&startup))

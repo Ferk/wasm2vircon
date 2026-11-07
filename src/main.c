@@ -15,7 +15,7 @@
 /* Prints the deliberately small public command-line interface. */
 static void print_usage(FILE *stream) {
   fprintf(stream, "Usage: wasm2vircon input.wasm [--entry NAME] "
-                  "[--skip-input-optimization] -o output.asm\n"
+                  "[--skip-input-optimization] [--optimization-remarks] -o output.asm\n"
                   "       wasm2vircon --validate-only input.wasm [--entry NAME] "
                   "[--skip-input-optimization]\n"
                   "       wasm2vircon --report-profile input.wasm\n"
@@ -31,6 +31,7 @@ static void print_usage(FILE *stream) {
                   "Binaryen normalization runs before compiler-owned processing and validation. "
                   "--skip-input-optimization\n"
                   "bypasses only those in-process passes for diagnostics and tests.\n"
+                  "--optimization-remarks reports lowering decisions on stderr; assembly is unchanged.\n"
                   "--report-profile writes a Binaryen-decoded module inventory and "
                   "complete Wasm text; it\n"
                   "does not claim that the module is accepted by the restricted "
@@ -45,6 +46,7 @@ int main(int argc, char **argv) {
   const char *output_path = NULL;
   const char *entry_name = "main";
   bool skip_input_optimization = false;
+  LoweringOptions lowering_options = {0};
   bool validate_only = false;
   bool report_profile = false;
   Diagnostics diagnostics;
@@ -75,6 +77,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[index], "--skip-input-optimization") == 0) {
       skip_input_optimization = true;
+      continue;
+    }
+    if (strcmp(argv[index], "--optimization-remarks") == 0) {
+      lowering_options.optimization_remarks = true;
       continue;
     }
     if (strcmp(argv[index], "--validate-only") == 0) {
@@ -133,7 +139,7 @@ int main(int argc, char **argv) {
     status = 0;
     goto done;
   }
-  if (!lower_module_to_vircon_ir(&validated, &program, &diagnostics))
+  if (!lower_module_to_vircon_ir(&validated, &program, &lowering_options, &diagnostics))
     goto done;
   vircon_ir_optimize_local(&program);
   vircon_ir_forward_memory(&program);
