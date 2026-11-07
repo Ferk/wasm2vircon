@@ -2555,21 +2555,152 @@ static void restore_if_address_facts(Context *context, const IfAddressFacts *fac
   }
 }
 
+/* Only canonical booleans can turn bitwise AND/OR into condition chains.
+ * Arbitrary i32 truthiness is insufficient: (2 & 1) is zero. */
+static bool expression_is_boolean(const WasmExpr *expression) {
+  if (expression->kind == WASM_EXPR_I32_CONST)
+    return expression->i32_value == 0 || expression->i32_value == 1;
+  if (expression->kind == WASM_EXPR_UNARY)
+    return expression->unary_op == WASM_UNARY_EQZ || expression->unary_op == WASM_UNARY_I64_EQZ;
+  if (expression->kind == WASM_EXPR_IF && expression->child_count == 3)
+    return expression_is_boolean(expression->children[1]) && expression_is_boolean(expression->children[2]);
+  if (expression->kind != WASM_EXPR_BINARY)
+    return false;
+  switch (expression->binary_op) {
+  case WASM_BINARY_EQ: case WASM_BINARY_NE:
+  case WASM_BINARY_LT_S: case WASM_BINARY_LT_U: case WASM_BINARY_GT_S: case WASM_BINARY_GT_U:
+  case WASM_BINARY_LE_S: case WASM_BINARY_LE_U: case WASM_BINARY_GE_S: case WASM_BINARY_GE_U:
+  case WASM_BINARY_F32_EQ: case WASM_BINARY_F32_NE: case WASM_BINARY_F32_LT: case WASM_BINARY_F32_LE:
+  case WASM_BINARY_F32_GT: case WASM_BINARY_F32_GE:
+    return true;
+  case WASM_BINARY_AND: case WASM_BINARY_OR:
+    return expression_is_boolean(expression->children[0]) && expression_is_boolean(expression->children[1]);
+  default:
+    return false;
+  }
+}
+
+/* Eager Wasm AND/OR may skip their right operand only if that operand has no
+ * effects and cannot trap. A guarded field read is safe; an ordinary load or
+ * integer division is deliberately not assumed safe. */
+static bool condition_is_pure_nontrapping(const Context *context, const WasmExpr *expression) {
+  switch (expression->kind) {
+  case WASM_EXPR_I32_CONST: case WASM_EXPR_I64_CONST: case WASM_EXPR_F32_CONST: case WASM_EXPR_LOCAL_GET:
+    return true;
+  case WASM_EXPR_UNARY:
+    if (expression->unary_op == WASM_UNARY_TRUNC_F32_TO_I32)
+      return false;
+    return condition_is_pure_nontrapping(context, expression->children[0]);
+  case WASM_EXPR_BINARY:
+    if (expression->binary_op == WASM_BINARY_DIV_S || expression->binary_op == WASM_BINARY_DIV_U ||
+        expression->binary_op == WASM_BINARY_REM_S || expression->binary_op == WASM_BINARY_REM_U)
+      return false;
+    return condition_is_pure_nontrapping(context, expression->children[0]) &&
+           condition_is_pure_nontrapping(context, expression->children[1]);
+  case WASM_EXPR_LOAD: {
+    const WasmExpr *pointer = expression->children[0];
+    uint64_t start;
+    if (pointer->kind == WASM_EXPR_I32_CONST)
+      return (uint64_t)(uint32_t)pointer->i32_value + expression->offset + expression->bytes <=
+             context->memory_bytes;
+    if (!context->fast_memory_active)
+      return false;
+    ScaledPointer scaled = {0};
+    uint32_t local, offset, base;
+    if (context->fast_scaled_index_active &&
+        parse_scaled_pointer(context, pointer, context->fast_scaled_index_local, NULL, &scaled) &&
+        !scaled.has_tee && scaled.scale == context->fast_scaled_scale &&
+        scaled.base_local == context->fast_scaled_base_local) {
+      start = (uint64_t)scaled.offset + expression->offset;
+    } else if (syntactic_pure_affine_local(pointer, &local, &offset) &&
+               local < context->local_alignment_count) {
+      base = context->local_address_bases[local];
+      if (base != context->fast_memory_base_local)
+        return false;
+      start = (uint64_t)offset + context->local_address_offsets[local] + expression->offset;
+    } else {
+      return false;
+    }
+    return start >= context->fast_memory_minimum_offset &&
+           start + expression->bytes <= context->fast_memory_maximum_end;
+  }
+  default:
+    return false;
+  }
+}
+
+/* Emit a condition directly into control flow. Keep exact floating comparison
+ * opcodes and invert the branch sense instead of replacing LT with GE: NaN
+ * makes those expressions non-complementary. */
+static bool lower_condition_branch(Context *context, const WasmExpr *expression,
+                                    const char *target, bool when_true) {
+  if (expression->kind == WASM_EXPR_I32_CONST)
+    return (expression->i32_value != 0) != when_true || emit(context, "  jmp %s", target);
+  if (expression->kind == WASM_EXPR_UNARY && expression->unary_op == WASM_UNARY_EQZ)
+    return lower_condition_branch(context, expression->children[0], target, !when_true);
+  if (expression->kind == WASM_EXPR_BINARY &&
+      (expression->binary_op == WASM_BINARY_EQ || expression->binary_op == WASM_BINARY_NE) &&
+      expression->children[1]->kind == WASM_EXPR_I32_CONST && expression->children[1]->i32_value == 0)
+    return lower_condition_branch(context, expression->children[0], target,
+        expression->binary_op == WASM_BINARY_EQ ? !when_true : when_true);
+  if (expression->kind == WASM_EXPR_IF && expression->child_count == 3) {
+    for (size_t arm = 1; arm <= 2; ++arm) {
+      const WasmExpr *constant = expression->children[arm];
+      if (constant->kind != WASM_EXPR_I32_CONST)
+        continue;
+      bool branch_on_arm = arm == 1;
+      if ((constant->i32_value != 0) == when_true)
+        return lower_condition_branch(context, expression->children[0], target, branch_on_arm) &&
+               lower_condition_branch(context, expression->children[3 - arm], target, when_true);
+      char done[64];
+      return fresh_label(context, "condition_done", done, sizeof(done)) &&
+             lower_condition_branch(context, expression->children[0], done, branch_on_arm) &&
+             lower_condition_branch(context, expression->children[3 - arm], target, when_true) &&
+             emit_label(context, done);
+    }
+    char otherwise[64], done[64];
+    return fresh_label(context, "condition_else", otherwise, sizeof(otherwise)) &&
+           fresh_label(context, "condition_done", done, sizeof(done)) &&
+           lower_condition_branch(context, expression->children[0], otherwise, false) &&
+           lower_condition_branch(context, expression->children[1], target, when_true) &&
+           emit(context, "  jmp %s", done) && emit_label(context, otherwise) &&
+           lower_condition_branch(context, expression->children[2], target, when_true) && emit_label(context, done);
+  }
+  if (expression->kind == WASM_EXPR_BINARY &&
+      (expression->binary_op == WASM_BINARY_AND || expression->binary_op == WASM_BINARY_OR) &&
+      expression_is_boolean(expression) && condition_is_pure_nontrapping(context, expression->children[0]) &&
+      condition_is_pure_nontrapping(context, expression->children[1])) {
+    bool is_or = expression->binary_op == WASM_BINARY_OR;
+    if (is_or == when_true)
+      return lower_condition_branch(context, expression->children[0], target, when_true) &&
+             lower_condition_branch(context, expression->children[1], target, when_true);
+    char done[64];
+    return fresh_label(context, "condition_done", done, sizeof(done)) &&
+           lower_condition_branch(context, expression->children[0], done, !when_true) &&
+           lower_condition_branch(context, expression->children[1], target, when_true) && emit_label(context, done);
+  }
+  Value condition = {0};
+  int previous = context->preferred_result_register;
+  context->preferred_result_register = 1;
+  bool success = lower_expression(context, expression, &condition);
+  context->preferred_result_register = previous;
+  if (!success || !condition.present || !load_value(context, 1, condition))
+    return false;
+  release(context, condition);
+  return emit(context, "  %s R1, %s", when_true ? "jt" : "jf", target);
+}
+
 /* Lowers a structured if and merges an optional one-word result from its two arms. */
 static bool lower_if_with_facts(Context *context, const WasmExpr *expression, Value *value,
                                  IfAddressFacts *facts) {
-  Value condition = {0}, arm = {0}, result = {0};
+  Value arm = {0}, result = {0};
   char else_label[64], end_label[64];
   bool has_result = expression->value_type == WASM_VALUE_I32 || expression->value_type == WASM_VALUE_F32;
-  int previous_result_register = context->preferred_result_register;
-
-  context->preferred_result_register = 1;
-  bool lowered_condition = lower_expression(context, expression->children[0], &condition);
-  context->preferred_result_register = previous_result_register;
-  if (!lowered_condition || !condition.present ||
-      !fresh_label(context, "if_end", end_label, sizeof(end_label)) || !load_value(context, 1, condition))
+  if (!fresh_label(context, "if_end", end_label, sizeof(end_label)) ||
+      (expression->child_count == 3 && !fresh_label(context, "if_else", else_label, sizeof(else_label))) ||
+      !lower_condition_branch(context, expression->children[0],
+                              expression->child_count == 3 ? else_label : end_label, false))
     return false;
-  release(context, condition);
 
   if (has_result) {
     result.slot = temp_slot(context);
@@ -2585,9 +2716,7 @@ static bool lower_if_with_facts(Context *context, const WasmExpr *expression, Va
   memcpy(facts->checked, context->checked_addresses, facts->checked_count * sizeof(CheckedAddress));
 
   if (expression->child_count == 3) {
-    if (!fresh_label(context, "if_else", else_label, sizeof(else_label)) ||
-        !emit(context, "  jf R1, %s", else_label) ||
-        !lower_expression(context, expression->children[1], &arm))
+    if (!lower_expression(context, expression->children[1], &arm))
       return false;
     if (has_result && arm.present && (!load_value(context, 1, arm) || !store_slot(context, result.slot, 1)))
       return false;
@@ -2604,8 +2733,7 @@ static bool lower_if_with_facts(Context *context, const WasmExpr *expression, Va
     if (!emit_label(context, end_label))
       return false;
   } else {
-    if (!emit(context, "  jf R1, %s", end_label) ||
-        !lower_expression(context, expression->children[1], &arm))
+    if (!lower_expression(context, expression->children[1], &arm))
       return false;
     release(context, arm);
     if (!emit_label(context, end_label))
@@ -5313,39 +5441,22 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
       const Target *branch_target = find_target(context, expression->name);
       const char *target = branch_target == NULL ? NULL : branch_target->label;
       int result_slot = branch_target == NULL ? 0 : branch_target->result_slot;
-      int previous_result_register = context->preferred_result_register;
-      bool lowered_condition;
       if (target == NULL || result_slot == 0 || !lower_expression(context, expression->children[0], &left) ||
-          !left.present || !materialize_borrowed(context, &left))
+          !left.present || !materialize_borrowed(context, &left) ||
+          !fresh_label(context, "br_if_fallthrough", end, sizeof(end)) ||
+          !lower_condition_branch(context, expression->children[1], end, false) ||
+          !load_value(context, 1, left) || !store_slot(context, result_slot, 1) ||
+          !emit(context, "  jmp %s", target))
         return false;
-      context->preferred_result_register = 1;
-      lowered_condition = lower_expression(context, expression->children[1], &condition);
-      context->preferred_result_register = previous_result_register;
-      if (!lowered_condition || !condition.present || !fresh_label(context, "br_if_fallthrough", end, sizeof(end)) ||
-          !load_value(context, 1, condition) || !emit(context, "  jf R1, %s", end) || !load_value(context, 1, left) ||
-          !store_slot(context, result_slot, 1) || !emit(context, "  jmp %s", target))
-        return false;
-      release(context, condition);
       if (!emit_label(context, end))
         return false;
       *value = left;
       return true;
     }
     {
-      int previous_result_register = context->preferred_result_register;
-      bool lowered_condition;
-      context->preferred_result_register = 1;
-      lowered_condition = lower_expression(context, expression->children[0], &condition);
-      context->preferred_result_register = previous_result_register;
-      if (!lowered_condition || !condition.present ||
-        !load_value(context, 1, condition))
-        return false;
-    }
-    release(context, condition);
-    {
       const char *target = find_target_label(context, expression->name);
       if (target != NULL)
-        return emit(context, "  jt R1, %s", target);
+        return lower_condition_branch(context, expression->children[0], target, true);
     }
     diagnostics_error(context->diagnostics, "conditional branch targets '%s' outside active structured control",
                       expression->name);

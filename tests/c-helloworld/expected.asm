@@ -12,4 +12,4 @@ out GPU_DrawingPointY, R1
 out GPU_Command, GPUCommand_DrawRegion
 
 # The application's resultless conditional is lowered as structured br_if.
-jt R1, __wasm_block_end_
+jf R1, __wasm_block_end_
