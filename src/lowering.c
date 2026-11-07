@@ -131,6 +131,11 @@ typedef struct AlignmentAnalysis {
   size_t target_count, target_capacity;
   bool failed;
 } AlignmentAnalysis;
+/* Inclusive/exclusive f32 bounds with an independent NaN exclusion fact. */
+typedef struct FloatRange {
+  bool has_lower, has_upper, excludes_nan, lower_open, upper_open;
+  double lower, upper;
+} FloatRange;
 /* Per-function lowering state, including structured targets and temp slots. */
 typedef struct Context {
   const ValidatedModule *validated;
@@ -149,6 +154,7 @@ typedef struct Context {
    * Vircon32 word. These facts are derived from every possible assignment;
    * the Wasm memarg alignment hint is deliberately not trusted. */
   uint8_t *local_alignments;
+  FloatRange *float_ranges;
   size_t local_alignment_count;
   uint32_t *local_address_bases, *local_address_offsets;
   CheckedAddress checked_addresses[16];
@@ -265,6 +271,8 @@ static bool emit_label(Context *context, const char *label) {
   size_t index;
   context->checked_address_count = 0;
   context->target_word_address_cached = false;
+  if (context->float_ranges != NULL)
+    memset(context->float_ranges, 0, context->local_alignment_count * sizeof(FloatRange));
   /* A label may be reached without executing the preceding textual path.
    * Reset aliases to their local's own runtime value at every join. */
   for (index = 0; index < context->local_alignment_count; ++index) {
@@ -2529,6 +2537,7 @@ static bool lower_versioned_loop(Context *context, const WasmExpr *loop,
  * equal source addresses do not prove R13 survived the generated branches. */
 typedef struct IfAddressFacts {
   uint32_t *bases, *offsets;
+  FloatRange *floats;
   CheckedAddress checked[16];
   size_t checked_count;
 } IfAddressFacts;
@@ -2544,6 +2553,7 @@ static void restore_if_address_facts(Context *context, const IfAddressFacts *fac
       continue;
     context->local_address_bases[i] = base;
     context->local_address_offsets[i] = facts->offsets[i];
+    context->float_ranges[i] = facts->floats[i];
   }
   context->checked_address_count = 0;
   for (size_t i = 0; i < facts->checked_count; ++i) {
@@ -2690,17 +2700,198 @@ static bool lower_condition_branch(Context *context, const WasmExpr *expression,
   return emit(context, "  %s R1, %s", when_true ? "jt" : "jf", target);
 }
 
+/* Decode finiteness from the Wasm f32 bits without depending on host libm. */
+static bool finite_f32(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  return (bits & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000);
+}
+
+static FloatRange exact_float_range(float value) {
+  if (!finite_f32(value))
+    return (FloatRange){0};
+  return (FloatRange){.has_lower = true, .has_upper = true, .excludes_nan = true,
+                      .lower = value, .upper = value};
+}
+
+/* Expressions with an unconditional integer bound. No inference is made
+ * from application capacities or intended coordinate values. */
+static void integer_conversion_range(const WasmExpr *expression, bool is_unsigned, double *lower, double *upper) {
+  *lower = is_unsigned ? 0 : -2147483648.0;
+  *upper = is_unsigned ? 4294967295.0 : 2147483647.0;
+  if (expression->kind == WASM_EXPR_I32_CONST) {
+    *lower = *upper = is_unsigned ? (double)(uint32_t)expression->i32_value : expression->i32_value;
+  } else if (expression->kind == WASM_EXPR_UNARY &&
+             (expression->unary_op == WASM_UNARY_EXTEND8_S || expression->unary_op == WASM_UNARY_EXTEND16_S) &&
+             !is_unsigned) {
+    *lower = expression->unary_op == WASM_UNARY_EXTEND8_S ? -128 : -32768;
+    *upper = expression->unary_op == WASM_UNARY_EXTEND8_S ? 127 : 32767;
+  } else if (expression->kind == WASM_EXPR_BINARY && expression->binary_op == WASM_BINARY_AND) {
+    for (size_t side = 0; side < 2; ++side) {
+      const WasmExpr *mask = expression->children[side];
+      if (mask->kind == WASM_EXPR_I32_CONST && (uint32_t)mask->i32_value <= INT32_MAX) {
+        *lower = 0;
+        *upper = mask->i32_value;
+      }
+    }
+  } else if (expression->kind == WASM_EXPR_BINARY && expression->binary_op == WASM_BINARY_SHR_U &&
+             expression->children[1]->kind == WASM_EXPR_I32_CONST) {
+    unsigned shift = (uint32_t)expression->children[1]->i32_value & 31u;
+    if (shift != 0) {
+      *lower = 0;
+      *upper = UINT32_MAX >> shift;
+    }
+  } else if (expression_is_boolean(expression)) {
+    *lower = 0;
+    *upper = 1;
+  }
+}
+
+/* Finite expression ranges are deliberately narrow. Floating arithmetic and
+ * memory loads remain unknown; even a clamped NaN must not become a safe CFI. */
+static FloatRange float_expression_range(const Context *context, const WasmExpr *expression) {
+  if (expression->kind == WASM_EXPR_F32_CONST)
+    return exact_float_range(expression->f32_value);
+  if (expression->kind == WASM_EXPR_LOCAL_GET && expression->index < context->local_alignment_count)
+    return context->float_ranges[expression->index];
+  if (expression->kind != WASM_EXPR_UNARY)
+    return (FloatRange){0};
+  const WasmExpr *child = expression->children[0];
+  if (expression->unary_op == WASM_UNARY_CONVERT_I32_S_TO_F32 ||
+      expression->unary_op == WASM_UNARY_CONVERT_I32_U_TO_F32) {
+    double lower, upper;
+    integer_conversion_range(child, expression->unary_op == WASM_UNARY_CONVERT_I32_U_TO_F32, &lower, &upper);
+    /* Account for f32 rounding: signed INT_MAX converts to +2^31, which is
+     * outside the trapping conversion's domain and must retain its check. */
+    return (FloatRange){.has_lower = true, .has_upper = true, .excludes_nan = true,
+                        .lower = (float)lower, .upper = (float)upper};
+  }
+  FloatRange range = float_expression_range(context, child);
+  if (expression->unary_op == WASM_UNARY_F32_NEG) {
+    return (FloatRange){.has_lower = range.has_upper, .has_upper = range.has_lower,
+        .excludes_nan = range.excludes_nan, .lower = -range.upper, .upper = -range.lower,
+        .lower_open = range.upper_open, .upper_open = range.lower_open};
+  }
+  if (expression->unary_op == WASM_UNARY_F32_ABS && range.has_lower && range.has_upper && range.excludes_nan) {
+    double a = range.lower < 0 ? -range.lower : range.lower;
+    double b = range.upper < 0 ? -range.upper : range.upper;
+    return (FloatRange){.has_lower = true, .has_upper = true, .excludes_nan = true,
+                        .lower = 0, .upper = a > b ? a : b};
+  }
+  return (FloatRange){0};
+}
+
+static bool float_range_fits_i32(FloatRange range) {
+  return range.excludes_nan && range.has_lower && range.has_upper && range.lower >= -2147483648.0 &&
+         (range.upper < 2147483648.0 || (range.upper == 2147483648.0 && range.upper_open));
+}
+
+/* Refine only facts implied by the selected condition outcome. False ordered
+ * comparisons admit NaN unless an earlier fact already excludes it. The root
+ * assignment check prevents an earlier predicate from describing a local
+ * subsequently overwritten while evaluating a compound condition. */
+static void refine_float_condition_impl(Context *context, const WasmExpr *root,
+                                         const WasmExpr *expression, bool truth) {
+  if (expression->kind == WASM_EXPR_UNARY && expression->unary_op == WASM_UNARY_EQZ) {
+    refine_float_condition_impl(context, root, expression->children[0], !truth);
+    return;
+  }
+  if (expression->kind == WASM_EXPR_IF && expression->child_count == 3) {
+    for (size_t arm = 1; arm <= 2; ++arm)
+      if (expression->children[arm]->kind == WASM_EXPR_I32_CONST &&
+          (expression->children[arm]->i32_value != 0) != truth) {
+        refine_float_condition_impl(context, root, expression->children[0], arm == 2);
+        refine_float_condition_impl(context, root, expression->children[3 - arm], truth);
+        return;
+      }
+    return;
+  }
+  if (expression->kind != WASM_EXPR_BINARY)
+    return;
+  if ((expression->binary_op == WASM_BINARY_AND && truth) ||
+      (expression->binary_op == WASM_BINARY_OR && !truth)) {
+    if (expression_is_boolean(expression)) {
+      refine_float_condition_impl(context, root, expression->children[0], truth);
+      refine_float_condition_impl(context, root, expression->children[1], truth);
+    }
+    return;
+  }
+  const WasmExpr *local = expression->children[0], *constant = expression->children[1];
+  WasmBinaryOp operation = expression->binary_op;
+  if (local->kind == WASM_EXPR_F32_CONST) {
+    const WasmExpr *swap = local; local = constant; constant = swap;
+    switch (operation) {
+    case WASM_BINARY_F32_LT: operation = WASM_BINARY_F32_GT; break;
+    case WASM_BINARY_F32_LE: operation = WASM_BINARY_F32_GE; break;
+    case WASM_BINARY_F32_GT: operation = WASM_BINARY_F32_LT; break;
+    case WASM_BINARY_F32_GE: operation = WASM_BINARY_F32_LE; break;
+    default: break;
+    }
+  }
+  if (local->kind != WASM_EXPR_LOCAL_GET || constant->kind != WASM_EXPR_F32_CONST ||
+      !finite_f32(constant->f32_value) || expression_assigns_local(root, local->index))
+    return;
+  FloatRange *range = &context->float_ranges[local->index];
+  if (!truth) {
+    if (operation == WASM_BINARY_F32_NE) {
+      operation = WASM_BINARY_F32_EQ;
+    } else if (range->excludes_nan) {
+      switch (operation) {
+      case WASM_BINARY_F32_LT: operation = WASM_BINARY_F32_GE; break;
+      case WASM_BINARY_F32_LE: operation = WASM_BINARY_F32_GT; break;
+      case WASM_BINARY_F32_GT: operation = WASM_BINARY_F32_LE; break;
+      case WASM_BINARY_F32_GE: operation = WASM_BINARY_F32_LT; break;
+      default: return;
+      }
+    } else {
+      return;
+    }
+  }
+  double bound = constant->f32_value;
+  if (operation == WASM_BINARY_F32_EQ) {
+    *range = exact_float_range(constant->f32_value);
+  } else if (operation == WASM_BINARY_F32_LT || operation == WASM_BINARY_F32_LE) {
+    bool open = operation == WASM_BINARY_F32_LT;
+    if (!range->has_upper || bound < range->upper) {
+      range->upper = bound;
+      range->upper_open = open;
+    } else if (bound == range->upper) {
+      range->upper_open |= open;
+    }
+    range->has_upper = range->excludes_nan = true;
+  } else if (operation == WASM_BINARY_F32_GT || operation == WASM_BINARY_F32_GE) {
+    bool open = operation == WASM_BINARY_F32_GT;
+    if (!range->has_lower || bound > range->lower) {
+      range->lower = bound;
+      range->lower_open = open;
+    } else if (bound == range->lower) {
+      range->lower_open |= open;
+    }
+    range->has_lower = range->excludes_nan = true;
+  }
+}
+
+static void refine_float_condition(Context *context, const WasmExpr *expression, bool truth) {
+  refine_float_condition_impl(context, expression, expression, truth);
+}
+
 /* Lowers a structured if and merges an optional one-word result from its two arms. */
 static bool lower_if_with_facts(Context *context, const WasmExpr *expression, Value *value,
                                  IfAddressFacts *facts) {
   Value arm = {0}, result = {0};
   char else_label[64], end_label[64];
   bool has_result = expression->value_type == WASM_VALUE_I32 || expression->value_type == WASM_VALUE_F32;
+  memcpy(facts->floats, context->float_ranges, context->local_alignment_count * sizeof(FloatRange));
   if (!fresh_label(context, "if_end", end_label, sizeof(end_label)) ||
       (expression->child_count == 3 && !fresh_label(context, "if_else", else_label, sizeof(else_label))) ||
       !lower_condition_branch(context, expression->children[0],
                               expression->child_count == 3 ? else_label : end_label, false))
     return false;
+
+  for (size_t i = 0; i < context->local_alignment_count; ++i)
+    if (!expression_assigns_local(expression->children[0], (uint32_t)i))
+      context->float_ranges[i] = facts->floats[i];
+  memcpy(facts->floats, context->float_ranges, context->local_alignment_count * sizeof(FloatRange));
 
   if (has_result) {
     result.slot = temp_slot(context);
@@ -2715,6 +2906,7 @@ static bool lower_if_with_facts(Context *context, const WasmExpr *expression, Va
   facts->checked_count = context->checked_address_count;
   memcpy(facts->checked, context->checked_addresses, facts->checked_count * sizeof(CheckedAddress));
 
+  refine_float_condition(context, expression->children[0], true);
   if (expression->child_count == 3) {
     if (!lower_expression(context, expression->children[1], &arm))
       return false;
@@ -2725,6 +2917,7 @@ static bool lower_if_with_facts(Context *context, const WasmExpr *expression, Va
     if (!emit(context, "  jmp %s", end_label) || !emit_label(context, else_label))
       return false;
     restore_if_address_facts(context, facts, NULL);
+    refine_float_condition(context, expression->children[0], false);
     if (!lower_expression(context, expression->children[2], &arm))
       return false;
     if (has_result && arm.present && (!load_value(context, 1, arm) || !store_slot(context, result.slot, 1)))
@@ -2749,13 +2942,17 @@ static bool lower_if(Context *context, const WasmExpr *expression, Value *value)
   size_t count = context->local_alignment_count;
   IfAddressFacts facts = {0};
   facts.bases = malloc((count == 0 ? 1 : 2 * count) * sizeof(uint32_t));
-  if (facts.bases == NULL) {
+  facts.floats = calloc(count == 0 ? 1 : count, sizeof(FloatRange));
+  if (facts.bases == NULL || facts.floats == NULL) {
+    free(facts.bases);
+    free(facts.floats);
     diagnostics_error(context->diagnostics, "out of memory merging conditional address facts");
     return false;
   }
   facts.offsets = facts.bases + count;
   bool success = lower_if_with_facts(context, expression, value, &facts);
   free(facts.bases);
+  free(facts.floats);
   return success;
 }
 
@@ -5007,6 +5204,7 @@ static bool emit_memory_fill_helper(Context *context) {
 static bool lower_expression_impl(Context *context, const WasmExpr *expression, Value *value) {
   Value left = {0}, right = {0}, condition = {0}, input = {0};
   ScaledPointer assigned_scaled = {0};
+  FloatRange assigned_float = {0}, conversion_range = {0};
   char label[64], end[64], false_label[64];
   size_t index;
   *value = (Value){0};
@@ -5098,6 +5296,8 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
         value->present = false;
       return true;
     }
+    if (local_value_type(context->function, expression->index) == WASM_VALUE_F32)
+      assigned_float = float_expression_range(context, expression->children[0]);
     if (context->fast_scaled_index_active && expression->child_count == 1)
       parse_scaled_pointer(context, expression->children[0], context->fast_scaled_index_local,
                             NULL, &assigned_scaled);
@@ -5138,6 +5338,8 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
         left.address_offset = context->local_address_offsets[expression->index];
       }
     }
+    if (local_value_type(context->function, expression->index) == WASM_VALUE_F32)
+      context->float_ranges[expression->index] = assigned_float;
     if (expression->is_tee) {
       if (!materialize_borrowed(context, &left))
         return false;
@@ -5168,6 +5370,9 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     if (expression->unary_op == WASM_UNARY_I64_EXTEND_I32_S || expression->unary_op == WASM_UNARY_I64_EXTEND_I32_U)
       return lower_i64_extend_i32(context, expression, value,
                                   expression->unary_op == WASM_UNARY_I64_EXTEND_I32_S);
+    if (expression->unary_op == WASM_UNARY_TRUNC_F32_TO_I32 ||
+        expression->unary_op == WASM_UNARY_TRUNC_SAT_F32_TO_I32)
+      conversion_range = float_expression_range(context, expression->children[0]);
     if (!lower_expression(context, expression->children[0], &left) || !left.present)
       return false;
     if (expression->unary_op == WASM_UNARY_REINTERPRET_F32_TO_I32 ||
@@ -5195,6 +5400,11 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     } else if (expression->unary_op == WASM_UNARY_CONVERT_I32_U_TO_F32) {
       if (!emit_f32_convert_i32_u(context))
         return false;
+    } else if ((expression->unary_op == WASM_UNARY_TRUNC_F32_TO_I32 ||
+                expression->unary_op == WASM_UNARY_TRUNC_SAT_F32_TO_I32) &&
+               float_range_fits_i32(conversion_range)) {
+      if (!emit(context, "  cfi R1"))
+        return false;
     } else if (expression->unary_op == WASM_UNARY_TRUNC_F32_TO_I32) {
       /* Wasm traps for NaN and values outside signed i32 range. The bounds
        * are exactly representable as f32; -2^31 is valid while +2^31 is not.
@@ -5218,7 +5428,8 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
           !fresh_label(context, "trunc_nan", nan, sizeof(nan)) ||
           !fresh_label(context, "trunc_done", done, sizeof(done)) || !emit(context, "  mov R2, 0x4F000000") ||
           !emit(context, "  fgt R2, R1") || !emit(context, "  jf R2, %s", special) ||
-          !emit(context, "  fmax R1, 0xCF000000") || !emit(context, "  cfi R1") ||
+          !emit(context, "  mov R2, 0xCF000000") || !emit(context, "  fmax R1, R2") ||
+          !emit(context, "  cfi R1") ||
           !emit(context, "  jmp %s", done) || !emit_label(context, special) || !emit(context, "  mov R2, R1") ||
           !emit(context, "  feq R2, R1") || !emit(context, "  jf R2, %s", nan) ||
           !emit(context, "  mov R1, 0x7FFFFFFF") || !emit(context, "  jmp %s", done) || !emit_label(context, nan) ||
@@ -5455,8 +5666,12 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     }
     {
       const char *target = find_target_label(context, expression->name);
-      if (target != NULL)
-        return lower_condition_branch(context, expression->children[0], target, true);
+      if (target != NULL) {
+        bool success = lower_condition_branch(context, expression->children[0], target, true);
+        if (success)
+          refine_float_condition(context, expression->children[0], false);
+        return success;
+      }
     }
     diagnostics_error(context->diagnostics, "conditional branch targets '%s' outside active structured control",
                       expression->name);
@@ -5550,6 +5765,10 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   context.preferred_result_register = -1;
   if (!initialize_local_alignments(&context))
     goto done;
+  context.float_ranges = calloc(context.local_alignment_count == 0 ? 1 : context.local_alignment_count,
+                                 sizeof(FloatRange));
+  if (context.float_ranges == NULL)
+    goto done;
   outgoing_slots = outgoing_call_slots(validated->module, function->body);
   local_words = local_storage_words(function);
   frame_slots = local_words;
@@ -5568,8 +5787,12 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   snprintf(context.return_label, sizeof(context.return_label), "__wasm_return_%zu",
            function_index(validated->module, function));
   if (!emit_label(&context, label) || !emit(&context, "  push BP") || !emit(&context, "  mov BP, SP") ||
-      !emit(&context, "  isub SP, %zu", frame_slots) || !initialize_function_locals(&context, local_words) ||
-      !lower_expression(&context, function->body, &result))
+      !emit(&context, "  isub SP, %zu", frame_slots) || !initialize_function_locals(&context, local_words))
+    goto done;
+  for (size_t i = function->param_count; i < context.local_alignment_count; ++i)
+    if (local_value_type(function, (uint32_t)i) == WASM_VALUE_F32)
+      context.float_ranges[i] = exact_float_range(0);
+  if (!lower_expression(&context, function->body, &result))
     goto done;
   if (function->result == WASM_VALUE_I32 || function->result == WASM_VALUE_F32 || function->result == WASM_VALUE_I64) {
     if (result.present) {
@@ -5625,6 +5848,7 @@ done:
   }
   dispose_targets(&context);
   dispose_jump_tables(&context);
+  free(context.float_ranges);
   free(context.local_alignments);
   free(context.local_address_bases);
   free(context.local_address_offsets);
