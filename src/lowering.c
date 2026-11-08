@@ -2668,7 +2668,9 @@ static bool condition_is_pure_nontrapping(const Context *context, const WasmExpr
  * opcodes and invert the branch sense instead of replacing LT with GE: NaN
  * makes those expressions non-complementary. */
 static bool lower_condition_branch(Context *context, const WasmExpr *expression,
-                                    const char *target, bool when_true) {
+                                    const char *target, bool when_true);
+static bool lower_condition_branch_impl(Context *context, const WasmExpr *expression,
+                                         const char *target, bool when_true) {
   if (expression->kind == WASM_EXPR_I32_CONST)
     return (expression->i32_value != 0) != when_true || emit(context, "  jmp %s", target);
   if (expression->kind == WASM_EXPR_UNARY && expression->unary_op == WASM_UNARY_EQZ) {
@@ -2726,6 +2728,40 @@ static bool lower_condition_branch(Context *context, const WasmExpr *expression,
     return false;
   release(context, condition);
   return emit(context, "  %s R1, %s", when_true ? "jt" : "jf", target);
+}
+
+/* Private condition joins do not change untouched Wasm locals. Preserve their
+ * address/range proofs just as ordinary structured-if joins do. R13's general
+ * register cache is deliberately excluded because condition loads may change
+ * it; the guarded loop's dedicated word pointer remains independently valid. */
+static bool lower_condition_branch(Context *context, const WasmExpr *expression,
+                                    const char *target, bool when_true) {
+  if (expression->kind != WASM_EXPR_IF &&
+      !(expression->kind == WASM_EXPR_BINARY &&
+        (expression->binary_op == WASM_BINARY_AND || expression->binary_op == WASM_BINARY_OR)))
+    return lower_condition_branch_impl(context, expression, target, when_true);
+  size_t count = context->local_alignment_count;
+  IfAddressFacts facts = {0};
+  facts.bases = malloc((count == 0 ? 1 : 2 * count) * sizeof(uint32_t));
+  facts.floats = malloc((count == 0 ? 1 : count) * sizeof(FloatRange));
+  if (facts.bases == NULL || facts.floats == NULL) {
+    free(facts.bases);
+    free(facts.floats);
+    diagnostics_error(context->diagnostics, "out of memory preserving condition proofs");
+    return false;
+  }
+  facts.offsets = facts.bases + count;
+  memcpy(facts.bases, context->local_address_bases, count * sizeof(uint32_t));
+  memcpy(facts.offsets, context->local_address_offsets, count * sizeof(uint32_t));
+  memcpy(facts.floats, context->float_ranges, count * sizeof(FloatRange));
+  facts.checked_count = context->checked_address_count;
+  memcpy(facts.checked, context->checked_addresses, facts.checked_count * sizeof(CheckedAddress));
+  bool success = lower_condition_branch_impl(context, expression, target, when_true);
+  if (success)
+    restore_if_address_facts(context, &facts, expression);
+  free(facts.bases);
+  free(facts.floats);
+  return success;
 }
 
 /* Decode finiteness from the Wasm f32 bits without depending on host libm. */

@@ -1,0 +1,26 @@
+(module
+  (import "env" "vircon_gpu_set_drawing_point" (func $point (param i32 i32)))
+  (memory 1)
+  (func $update (param $x f32) (result i32)
+    (local $p i32) (local $field i32) (local $i i32) (local $discard i32)
+    (local.set $p (i32.const 256))
+    (f32.store (i32.const 256) (local.get $x))
+    (f32.store (i32.const 264) (f32.const 2))
+    (loop $walk
+      (local.set $field (i32.add (local.get $p) (i32.const 8)))
+      (local.set $discard (i32.load (local.get $p)))
+      (local.set $discard (i32.load offset=4 (local.get $p)))
+      ;; This private condition join must preserve field = p + 8.
+      (if (if (result i32) (f32.lt (f32.load (local.get $p)) (f32.const 0))
+            (then (i32.const 1)) (else (f32.gt (f32.load (local.get $p)) (f32.const 629))))
+        (then (f32.store (local.get $field) (f32.neg (f32.load (local.get $field))))))
+      (local.set $p (i32.add (local.get $p) (i32.const 16)))
+      (br_if $walk (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 1))))
+    (i32.trunc_f32_s (f32.load (i32.const 264))))
+  (func $entry
+    (local $errors i32)
+    (local.set $errors (i32.ne (call $update (f32.const -1)) (i32.const -2)))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $update (f32.const 1)) (i32.const 2))))
+    (local.set $errors (i32.add (local.get $errors) (i32.ne (call $update (f32.const nan)) (i32.const 2))))
+    (call $point (local.get $errors) (i32.const 714)))
+  (export "main" (func $entry)))
