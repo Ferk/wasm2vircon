@@ -31,6 +31,8 @@ static void print_usage(FILE *stream) {
                   "Binaryen normalization runs before compiler-owned processing and validation. "
                   "--skip-input-optimization\n"
                   "bypasses only those in-process passes for diagnostics and tests.\n"
+                  "--input-optimization=cleanup|locals|loops|cse|none selects an in-process pass profile.\n"
+                  "Cleanup is the default; locals, loops, and cse are opt-in evaluation profiles.\n"
                   "--optimization-remarks reports lowering decisions on stderr; assembly is unchanged.\n"
                   "--report-profile writes a Binaryen-decoded module inventory and "
                   "complete Wasm text; it\n"
@@ -45,7 +47,9 @@ int main(int argc, char **argv) {
   const char *input_path = NULL;
   const char *output_path = NULL;
   const char *entry_name = "main";
-  bool skip_input_optimization = false;
+  bool skip_input_optimization = false, explicit_input_optimization = false;
+  WasmInputOptimization input_optimization = WASM_INPUT_CLEANUP;
+  const char *input_optimization_name = "cleanup";
   LoweringOptions lowering_options = {0};
   bool validate_only = false;
   bool report_profile = false;
@@ -79,6 +83,27 @@ int main(int argc, char **argv) {
       skip_input_optimization = true;
       continue;
     }
+    if (strncmp(argv[index], "--input-optimization=", 21) == 0) {
+      const char *name = argv[index] + 21;
+      if (strcmp(name, "none") == 0)
+        input_optimization = WASM_INPUT_NONE;
+      else if (strcmp(name, "cleanup") == 0)
+        input_optimization = WASM_INPUT_CLEANUP;
+      else if (strcmp(name, "locals") == 0)
+        input_optimization = WASM_INPUT_LOCALS;
+      else if (strcmp(name, "loops") == 0)
+        input_optimization = WASM_INPUT_LOOPS;
+      else if (strcmp(name, "cse") == 0)
+        input_optimization = WASM_INPUT_CSE;
+      else {
+        diagnostics_error(&diagnostics, "unknown input optimization '%s'; choose none, cleanup, locals, loops, or cse",
+                          name);
+        goto done;
+      }
+      explicit_input_optimization = true;
+      input_optimization_name = name;
+      continue;
+    }
     if (strcmp(argv[index], "--optimization-remarks") == 0) {
       lowering_options.optimization_remarks = true;
       continue;
@@ -109,6 +134,14 @@ int main(int argc, char **argv) {
     }
     input_path = argv[index];
   }
+  if (skip_input_optimization && explicit_input_optimization) {
+    diagnostics_error(&diagnostics, "--skip-input-optimization and --input-optimization cannot be combined");
+    goto done;
+  }
+  if (skip_input_optimization) {
+    input_optimization = WASM_INPUT_NONE;
+    input_optimization_name = "none";
+  }
   if (validate_only && report_profile) {
     diagnostics_error(&diagnostics, "--validate-only and --report-profile cannot be used "
                                     "together");
@@ -125,7 +158,7 @@ int main(int argc, char **argv) {
     status = 0;
     goto done;
   }
-  if (!wasm_module_load(input_path, entry_name, !skip_input_optimization, &module, &diagnostics)) {
+  if (!wasm_module_load(input_path, entry_name, input_optimization, &module, &diagnostics)) {
     goto done;
   }
   if (!wasm_module_legalize_linker_artifacts(&module, &diagnostics)) {
@@ -139,6 +172,8 @@ int main(int argc, char **argv) {
     status = 0;
     goto done;
   }
+  if (lowering_options.optimization_remarks)
+    diagnostics_note(&diagnostics, "optimization: input profile=%s", input_optimization_name);
   if (!lower_module_to_vircon_ir(&validated, &program, &lowering_options, &diagnostics))
     goto done;
   vircon_ir_optimize_local(&program);

@@ -1767,7 +1767,7 @@ static bool restore_memory_image(BinaryenModuleRef source, const WasmModule *ori
   return true;
 }
 
-/* Runs the supported narrow Binaryen cleanup profile without creating a file.
+/* Runs one explicit Binaryen normalization profile without creating a file.
  *
  * The compiler-owned decoder still receives a fresh Binaryen module from the
  * optimized bytes. This keeps Binaryen objects at the Wasm frontend boundary
@@ -1775,8 +1775,29 @@ static bool restore_memory_image(BinaryenModuleRef source, const WasmModule *ori
 static BinaryenModuleRef normalize_binaryen_module(BinaryenModuleRef source, const char *entry_name,
                                                    const WasmBinaryMetadata *input_metadata,
                                                    WasmBinaryMetadata *output_metadata,
-                                                   Diagnostics *diagnostics) {
-  static const char *passes[] = {"remove-unused-module-elements", "vacuum"};
+                                                   WasmInputOptimization optimization, Diagnostics *diagnostics) {
+  static const char *cleanup[] = {"remove-unused-module-elements", "vacuum"};
+  static const char *locals[] = {"remove-unused-module-elements", "simplify-locals-nostructure", "vacuum"};
+  static const char *loops[] = {"remove-unused-module-elements", "licm", "vacuum"};
+  static const char *cse[] = {"remove-unused-module-elements", "local-cse", "optimize-instructions", "vacuum"};
+  const char **passes = cleanup;
+  size_t pass_count = sizeof(cleanup) / sizeof(*cleanup);
+  switch (optimization) {
+  case WASM_INPUT_LOCALS:
+    passes = locals;
+    pass_count = sizeof(locals) / sizeof(*locals);
+    break;
+  case WASM_INPUT_LOOPS:
+    passes = loops;
+    pass_count = sizeof(loops) / sizeof(*loops);
+    break;
+  case WASM_INPUT_CSE:
+    passes = cse;
+    pass_count = sizeof(cse) / sizeof(*cse);
+    break;
+  default:
+    break;
+  }
   BinaryenModuleAllocateAndWriteResult encoded;
   BinaryenModuleRef normalized;
   WasmModule original_image = {0};
@@ -1803,7 +1824,7 @@ static BinaryenModuleRef normalize_binaryen_module(BinaryenModuleRef source, con
     wasm_module_dispose(&original_image);
     return NULL;
   }
-  BinaryenModuleRunPasses(source, passes, sizeof(passes) / sizeof(*passes));
+  BinaryenModuleRunPasses(source, passes, pass_count);
   if (original_image.has_memory &&
       (!BinaryenHasMemory(source) || BinaryenGetNumDataSegments(source) != original_image.data_segment_count) &&
       !restore_memory_image(source, &original_image, diagnostics)) {
@@ -1839,7 +1860,7 @@ static BinaryenModuleRef normalize_binaryen_module(BinaryenModuleRef source, con
 }
 
 /* Loads, validates, and converts one Wasm module through the Binaryen C API. */
-bool wasm_module_load(const char *path, const char *entry_name, bool optimize_input, WasmModule *module,
+bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, WasmModule *module,
                       Diagnostics *diagnostics) {
   char *contents = NULL, *filtered = NULL;
   size_t size = 0, filtered_size = 0;
@@ -1881,10 +1902,11 @@ bool wasm_module_load(const char *path, const char *entry_name, bool optimize_in
   if (dwarf.line_table_present && !dwarf.line_table_supported)
     diagnostics_note(diagnostics, "input DWARF was safely ignored for source mapping: %s; translation continues",
                      dwarf.line_error != NULL ? dwarf.line_error : "unsupported line-table encoding");
-  if (optimize_input && needs_binaryen_normalization(source, entry_name)) {
+  if (optimization != WASM_INPUT_NONE &&
+      (optimization != WASM_INPUT_CLEANUP || needs_binaryen_normalization(source, entry_name))) {
     WasmBinaryMetadata normalized_metadata;
     BinaryenModuleRef normalized =
-        normalize_binaryen_module(source, entry_name, &metadata, &normalized_metadata, diagnostics);
+        normalize_binaryen_module(source, entry_name, &metadata, &normalized_metadata, optimization, diagnostics);
     BinaryenModuleDispose(source);
     if (normalized == NULL) {
       wasm_dwarf_dispose(&dwarf);

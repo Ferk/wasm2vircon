@@ -235,9 +235,17 @@ typedef struct WasmModule {
   size_t data_segment_count;
 } WasmModule;
 
-/* Decodes a Wasm file into the compiler-owned frontend model, optionally
- * bypassing only the in-process cleanup passes for diagnostics and tests. */
-bool wasm_module_load(const char *path, const char *entry_name, bool optimize_input, WasmModule *module,
+/* Explicit pass allowlist. Additional profiles are opt-in experiments; cleanup
+ * remains the compatibility default. NONE is --skip-input-optimization. */
+typedef enum WasmInputOptimization {
+  WASM_INPUT_NONE,
+  WASM_INPUT_CLEANUP,
+  WASM_INPUT_LOCALS,
+  WASM_INPUT_LOOPS,
+  WASM_INPUT_CSE
+} WasmInputOptimization;
+/* Decodes a Wasm file after the selected in-process normalization profile. */
+bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, WasmModule *module,
                       Diagnostics *diagnostics);
 /* Writes a Binaryen-decoded module inventory and complete printed Wasm text. */
 bool wasm_module_report_profile(const char *path, FILE *stream, Diagnostics *diagnostics);

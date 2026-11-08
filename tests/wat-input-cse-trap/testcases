@@ -1,0 +1,5 @@
+source=../wat-condition-eager-trap/eager-trap.wat
+entry=main
+input_optimization=cse
+sim_commands=../wat-condition-eager-trap/v32sim.commands
+sim_expectations=../wat-condition-eager-trap/expected.sim

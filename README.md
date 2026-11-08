@@ -88,6 +88,14 @@ loop locals, independent store guards, direct condition rewrites and proven
 safe float conversions. They go to stderr and do not change assembly. An
 accepted loop still has runtime guards and can execute its checked fallback.
 
+The default input pass profile remains `cleanup`. Opt-in evaluation profiles
+are available as `--input-optimization=locals`, `loops`, or `cse`; they run
+selected Binaryen passes before restricted-profile validation. A transformed
+module can therefore be rejected if it introduces an unsupported Wasm form.
+`--input-optimization=none` is equivalent to `--skip-input-optimization`; these
+two flags cannot be combined. See the [canonicalization comparison workflow](examples/test/README.md#comparing-input-canonicalization)
+for pass lists and reproducible measurements on saved Wasm inputs.
+
 ## Build wasm2vircon from source
 
 ### Prerequisites

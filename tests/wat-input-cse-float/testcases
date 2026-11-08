@@ -1,0 +1,6 @@
+source=../wat-float-conversion-fallback/fallback.wat
+entry=main
+input_optimization=cse
+wasm_as_options=--enable-nontrapping-float-to-int
+sim_commands=../wat-float-conversion-fallback/v32sim.commands
+sim_expectations=../wat-float-conversion-fallback/expected.sim

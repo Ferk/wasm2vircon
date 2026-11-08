@@ -5831,6 +5831,15 @@ static bool initialize_data(const ValidatedModule *validated, Context *context) 
   return true;
 }
 
+/* Shape counters make opt-in canonicalization comparisons visible without
+ * exposing Binaryen objects to target lowering. Counts describe decoded Wasm. */
+static size_t expression_count_kind(const WasmExpr *expression, WasmExprKind kind) {
+  size_t count = expression->kind == kind;
+  for (size_t i = 0; i < expression->child_count; ++i)
+    count += expression_count_kind(expression->children[i], kind);
+  return count;
+}
+
 /* Emits one reachable Wasm function and its compiler-defined frame. */
 static bool lower_function(const ValidatedModule *validated, const WasmFunction *function, VirconIrProgram *program,
                            Diagnostics *diagnostics, uint32_t memory_bytes, bool memory_can_grow,
@@ -5849,6 +5858,13 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   context.memory_bytes = memory_bytes;
   context.memory_can_grow = memory_can_grow;
   context.preferred_result_register = -1;
+  if (context.optimization_remarks)
+    diagnostics_note(
+        diagnostics,
+        "optimization: function '%s': Wasm shape locals=%zu, loops=%zu, conditionals=%zu, loads=%zu, stores=%zu",
+        function->diagnostic_name != NULL ? function->diagnostic_name : function->name, function->local_count,
+        expression_count_kind(function->body, WASM_EXPR_LOOP), expression_count_kind(function->body, WASM_EXPR_IF),
+        expression_count_kind(function->body, WASM_EXPR_LOAD), expression_count_kind(function->body, WASM_EXPR_STORE));
   if (!initialize_local_alignments(&context))
     goto done;
   context.float_ranges = calloc(context.local_alignment_count == 0 ? 1 : context.local_alignment_count,

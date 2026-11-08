@@ -70,3 +70,51 @@ In script mode the options are `EXAMPLES` and `ENABLE_V32SIM`; the
 `BENCHMARK_EXAMPLES` and `BENCHMARK_ENABLE_V32SIM` names apply to the CTest
 configuration above. CTest cache settings do not carry over to a separate
 `cmake -P` invocation.
+
+## Comparing input canonicalization
+
+The collector now saves the exact measured Wasm modules in `inputs/`, named
+`<example>.wasm`. Reuse those files to compare backend changes without rebuilding
+frontends. `WASM_INPUT_DIR` selects this replay mode and disables frontend builds:
+
+```sh
+cmake -DWASM_INPUT_DIR=/absolute/path/to/baseline/inputs \
+  -DINPUT_OPTIMIZATION=cse -DOPTIMIZATION_REMARKS=ON \
+  -DWASM2VIRCON_EXECUTABLE=/absolute/path/to/wasm2vircon \
+  -DOUTPUT_DIR=build/cse-comparison -P examples/test/benchmark.cmake
+```
+
+`INPUT_OPTIMIZATION` selects the compiler's opt-in pass profiles:
+
+| Profile | Binaryen passes after removing unused module elements |
+| --- | --- |
+| `cleanup` (default) | `vacuum` |
+| `locals` | `simplify-locals-nostructure`, `vacuum` |
+| `loops` | `licm`, `vacuum` |
+| `cse` | `local-cse`, `optimize-instructions`, `vacuum` |
+| `none` | No normalization, including no export cleanup |
+
+All profiles preserve the input memory image. Default cleanup retains its
+existing conditional activation; opt-in profiles also run on simple modules.
+Additional profiles may produce forms outside the restricted backend's supported
+Wasm subset, so compare acceptance and correctness as well as speed and size.
+
+To compare the four normalization profiles across all six saved frontends:
+
+```sh
+python3 examples/test/canonicalization.py \
+  --translator /absolute/path/to/wasm2vircon \
+  --input-dir /absolute/path/to/baseline/inputs \
+  --output-dir build/canonicalization \
+  --simulator /absolute/path/to/v32sim --bios /absolute/path/to/Bios.v32
+```
+
+Omit both simulator arguments for static metrics only. `--jobs 4` runs four
+independent fixed-clock collectors concurrently (the default is one). `--examples` and
+`--profiles` select subsets. The script writes `comparison.csv`, `cases.csv`,
+and `report.md`; each profile/example directory keeps collector logs, tool
+hashes, source shape and loop remarks, original input hashes, assembly, and
+simulator output. Unsupported transformations are reported as `rejected` and
+remaining combinations continue; baseline failures and simulator failures make
+the comparison command fail. Compare per-case CPU and FPS, since aggregate tour
+instruction counts change with the number of completed updates.

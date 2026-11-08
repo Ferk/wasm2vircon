@@ -27,6 +27,25 @@ if(NOT DEFINED EXAMPLES OR EXAMPLES STREQUAL "")
   set(EXAMPLES c-boids cpp-boids zig-boids rust-boids tinygo-boids as-boids)
 endif()
 
+if(DEFINED WASM_INPUT_DIR AND NOT WASM_INPUT_DIR STREQUAL "")
+  get_filename_component(WASM_INPUT_DIR "${WASM_INPUT_DIR}" ABSOLUTE)
+  if(NOT IS_DIRECTORY "${WASM_INPUT_DIR}")
+    message(FATAL_ERROR "WASM_INPUT_DIR is not a directory: ${WASM_INPUT_DIR}")
+  endif()
+  set(BUILD_EXAMPLES OFF)
+endif()
+set(translator_options)
+if(DEFINED INPUT_OPTIMIZATION)
+  set(input_profiles none cleanup locals loops cse)
+  if(NOT INPUT_OPTIMIZATION IN_LIST input_profiles)
+    message(FATAL_ERROR "Unknown INPUT_OPTIMIZATION: ${INPUT_OPTIMIZATION}")
+  endif()
+  list(APPEND translator_options "--input-optimization=${INPUT_OPTIMIZATION}")
+endif()
+if(OPTIMIZATION_REMARKS)
+  list(APPEND translator_options --optimization-remarks)
+endif()
+
 set(wasm2vircon_was_explicit FALSE)
 if(DEFINED WASM2VIRCON_EXECUTABLE AND NOT WASM2VIRCON_EXECUTABLE STREQUAL "")
   set(wasm2vircon_was_explicit TRUE)
@@ -89,7 +108,7 @@ if(BUILD_EXAMPLES)
   file(REMOVE_RECURSE "${OUTPUT_DIR}/work")
 endif()
 file(REMOVE_RECURSE "${OUTPUT_DIR}/artifacts")
-file(MAKE_DIRECTORY "${OUTPUT_DIR}/work" "${OUTPUT_DIR}/artifacts")
+file(MAKE_DIRECTORY "${OUTPUT_DIR}/work" "${OUTPUT_DIR}/artifacts" "${OUTPUT_DIR}/inputs")
 
 set(SUMMARY_CSV "${OUTPUT_DIR}/summary.csv")
 set(FRAMES_CSV "${OUTPUT_DIR}/frames.csv")
@@ -142,7 +161,9 @@ file(WRITE "${ENVIRONMENT_TXT}"
   "wasm2vircon.path=${WASM2VIRCON_EXECUTABLE}\n"
   "wasm2vircon.sha256=${wasm2vircon_sha256}\n"
   "assemble.path=${ASSEMBLE_EXECUTABLE}\n"
-  "assemble.sha256=${assemble_sha256}\n")
+  "assemble.sha256=${assemble_sha256}\n"
+  "input_optimization=${INPUT_OPTIMIZATION}\n"
+  "wasm_input_dir=${WASM_INPUT_DIR}\n")
 if(GIT_EXECUTABLE)
   execute_process(
     COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
@@ -440,7 +461,9 @@ foreach(example IN LISTS EXAMPLES)
     set(project_file "as-boids")
   endif()
 
-  if(BUILD_EXAMPLES)
+  if(DEFINED WASM_INPUT_DIR AND NOT WASM_INPUT_DIR STREQUAL "")
+    set(wasm_file "${WASM_INPUT_DIR}/${example}.wasm")
+  elseif(BUILD_EXAMPLES)
     if(example STREQUAL "as-boids")
       find_program(NODE_EXECUTABLE NAMES node)
       if(NOT NODE_EXECUTABLE OR NOT EXISTS "${example_dir}/node_modules/assemblyscript/bin/asc.js")
@@ -533,10 +556,14 @@ foreach(example IN LISTS EXAMPLES)
     continue()
   endif()
 
+  set(saved_input "${OUTPUT_DIR}/inputs/${example}.wasm")
+  if(NOT wasm_file STREQUAL saved_input)
+    configure_file("${wasm_file}" "${saved_input}" COPYONLY)
+  endif()
   set(asm_file "${OUTPUT_DIR}/artifacts/${example}.asm")
   set(vbin_file "${OUTPUT_DIR}/artifacts/${example}.vbin")
   run_checked("${example} wasm2vircon translation"
-    "${WASM2VIRCON_EXECUTABLE}" "${wasm_file}" --entry "${entry}" -o "${asm_file}")
+    "${WASM2VIRCON_EXECUTABLE}" "${wasm_file}" --entry "${entry}" ${translator_options} -o "${asm_file}")
   run_checked("${example} assembly"
     "${ASSEMBLE_EXECUTABLE}" -o "${vbin_file}" "${asm_file}")
   set(runtime_metric "not_available")
