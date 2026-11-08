@@ -5493,8 +5493,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
           !fresh_label(context, "trunc_nan", nan, sizeof(nan)) ||
           !fresh_label(context, "trunc_done", done, sizeof(done)) || !emit(context, "  mov R2, 0x4F000000") ||
           !emit(context, "  fgt R2, R1") || !emit(context, "  jf R2, %s", special) ||
-          !emit(context, "  mov R2, 0xCF000000") || !emit(context, "  fmax R1, R2") ||
-          !emit(context, "  cfi R1") ||
+          !emit(context, "  fmax R1, 0xCF000000") || !emit(context, "  cfi R1") ||
           !emit(context, "  jmp %s", done) || !emit_label(context, special) || !emit(context, "  mov R2, R1") ||
           !emit(context, "  feq R2, R1") || !emit(context, "  jf R2, %s", nan) ||
           !emit(context, "  mov R1, 0x7FFFFFFF") || !emit(context, "  jmp %s", done) || !emit_label(context, nan) ||
@@ -5539,7 +5538,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
       context->target_word_address_base_local = cached_base_local;
       context->target_word_address_offset = cached_offset;
     } else if (expression->unary_op == WASM_UNARY_F32_NEAREST) {
-      char ordinary[64], even[64], done[64];
+      char ordinary[64], even[64], signed_zero[64], done[64];
       bool address_was_cached = context->target_word_address_cached;
       uint32_t cached_base_local = context->target_word_address_base_local;
       uint32_t cached_offset = context->target_word_address_offset;
@@ -5549,12 +5548,17 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
        * select the even integer using the safely representable floor value. */
       if (!fresh_label(context, "f32_nearest_ordinary", ordinary, sizeof(ordinary)) ||
           !fresh_label(context, "f32_nearest_even", even, sizeof(even)) ||
+          !fresh_label(context, "f32_nearest_signed_zero", signed_zero, sizeof(signed_zero)) ||
           !fresh_label(context, "f32_nearest_done", done, sizeof(done)) || !emit(context, "  mov R2, R1") ||
           !emit(context, "  flr R2") || !emit(context, "  mov R3, R1") || !emit(context, "  fsub R3, R2") ||
           !emit(context, "  feq R3, 0x3F000000") || !emit(context, "  jf R3, %s", ordinary) ||
           !emit(context, "  mov R4, R2") || !emit(context, "  cfi R4") || !emit(context, "  and R4, 1") ||
           !emit(context, "  jf R4, %s", even) || !emit(context, "  fadd R2, 0x3F800000") ||
-          !emit_label(context, even) || !emit(context, "  mov R1, R2") || !emit(context, "  jmp %s", done) ||
+          !emit_label(context, even) || !emit(context, "  mov R3, R2") || !emit(context, "  feq R3, 0") ||
+          !emit(context, "  jf R3, %s", signed_zero) || !emit(context, "  mov R3, R1") ||
+          !emit(context, "  flt R3, 0") || !emit(context, "  jf R3, %s", signed_zero) ||
+          !emit(context, "  fsgn R2") || !emit_label(context, signed_zero) ||
+          !emit(context, "  mov R1, R2") || !emit(context, "  jmp %s", done) ||
           !emit_label(context, ordinary) || !emit(context, "  round R1") || !emit_label(context, done))
         return false;
 

@@ -10,6 +10,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 
 /* Canonical assembler spellings are deliberately owned by this emitter. */
 static const char *const OPCODE_NAMES[VIRCON_IR_OPCODE_COUNT] = {
@@ -43,11 +44,34 @@ static bool emit_integer(FILE *file, uint32_t value, VirconIrIntegerFormat forma
 }
 
 /* Writes one typed instruction operand, including target memory syntax. */
-static bool emit_operand(FILE *file, const VirconIrOperand *operand) {
+static bool emit_operand(FILE *file, const VirconIrOperand *operand, bool float_rhs) {
   switch (operand->kind) {
     case VIRCON_IR_OPERAND_REGISTER:
       return emit_register(file, operand->reg);
     case VIRCON_IR_OPERAND_IMMEDIATE:
+      if (float_rhs) {
+        /* IR immediates are target words. The assembler numerically converts
+         * integer literals on float opcodes, so hex bits must become a real
+         * decimal float literal. The assembler requires ordinary decimal
+         * notation, including a decimal point for integer values and -0. */
+        float value;
+        if ((operand->immediate & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000))
+          return false; /* Nonfinite operands are materialized in registers. */
+        memcpy(&value, &operand->immediate, sizeof(value));
+        unsigned exponent = (operand->immediate >> 23) & 255u;
+        unsigned digits = exponent == 0 ? 149 : exponent < 150 ? 150 - exponent : 0;
+        /* A binary32 fraction has at most 149 binary places. This many
+         * decimal places represents it exactly; trim redundant zeroes. */
+        char literal[192];
+        int length = snprintf(literal, sizeof(literal), "%.*f", (int)digits, (double)value);
+        if (length < 0 || (size_t)length >= sizeof(literal))
+          return false;
+        if (digits == 0)
+          return fprintf(file, "%s.0", literal) >= 0;
+        while (length >= 2 && literal[length - 1] == '0' && literal[length - 2] != '.')
+          literal[--length] = '\0';
+        return fputs(literal, file) >= 0;
+      }
       return emit_integer(file, operand->immediate, operand->integer_format, operand->hexadecimal_digits);
     case VIRCON_IR_OPERAND_SYMBOL:
       return operand->symbol != NULL && fputs(operand->symbol, file) >= 0;
@@ -81,8 +105,11 @@ static bool emit_node(FILE *file, const VirconIrNode *node) {
   opcode = node->opcode < VIRCON_IR_OPCODE_COUNT ? OPCODE_NAMES[node->opcode] : NULL;
   if (opcode == NULL || fprintf(file, "  %s", opcode) < 0)
     return false;
+  bool float_rhs = (node->opcode >= VIRCON_IR_OPCODE_FADD && node->opcode <= VIRCON_IR_OPCODE_FGE) ||
+                   node->opcode == VIRCON_IR_OPCODE_FMIN || node->opcode == VIRCON_IR_OPCODE_FMAX ||
+                   node->opcode == VIRCON_IR_OPCODE_POW || node->opcode == VIRCON_IR_OPCODE_ATAN2;
   for (index = 0; index < node->operand_count; ++index) {
-    if (fputs(index == 0 ? " " : ", ", file) < 0 || !emit_operand(file, &node->operands[index]))
+    if (fputs(index == 0 ? " " : ", ", file) < 0 || !emit_operand(file, &node->operands[index], float_rhs && index == 1))
       return false;
   }
   if (node->comment != NULL && fprintf(file, "  ; %s", node->comment) < 0)

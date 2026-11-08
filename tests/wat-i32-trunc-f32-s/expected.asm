@@ -1,7 +1,7 @@
 feq R2, R1
 jf R2, __wasm_trap
-flt R2, 0xCF000000
+flt R2, -2147483648.0
 jt R2, __wasm_trap
-fge R2, 0x4F000000
+fge R2, 2147483648.0
 jt R2, __wasm_trap
 cfi R1

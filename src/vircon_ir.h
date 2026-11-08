@@ -115,7 +115,8 @@ typedef enum VirconIrIntegerFormat {
   VIRCON_IR_INTEGER_HEXADECIMAL
 } VirconIrIntegerFormat;
 
-/* One instruction operand; symbol is owned only for VIRCON_IR_OPERAND_SYMBOL. */
+/* One instruction operand; symbol is owned only for VIRCON_IR_OPERAND_SYMBOL.
+ * Immediate words on floating opcodes contain f32 bits, not numeric integers. */
 typedef struct VirconIrOperand {
   VirconIrOperandKind kind;
   VirconIrRegister reg;
