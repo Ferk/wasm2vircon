@@ -552,8 +552,15 @@ static const char *load_opcode(BinaryenExpressionRef source) {
   uint32_t bytes = BinaryenLoadGetBytes(source);
   bool signed_load = BinaryenLoadIsSigned(source);
   BinaryenType type = BinaryenExpressionGetType(source);
-  if (type == BinaryenTypeInt64())
+  if (type == BinaryenTypeInt64()) {
+    if (bytes == 1)
+      return signed_load ? "i64.load8_s" : "i64.load8_u";
+    if (bytes == 2)
+      return signed_load ? "i64.load16_s" : "i64.load16_u";
+    if (bytes == 4)
+      return signed_load ? "i64.load32_s" : "i64.load32_u";
     return "i64.load";
+  }
   if (type == BinaryenTypeFloat32())
     return "f32.load";
   if (bytes == 1)

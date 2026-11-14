@@ -1,0 +1,2 @@
+out GPU_DrawingPointX
+out GPU_DrawingPointY

@@ -3571,6 +3571,28 @@ static bool lower_i64_load(Context *context, const WasmExpr *expression, Value *
   Value pointer = {0}, result = {0};
   int high_slot;
 
+  if (expression->bytes < 8) {
+    WasmExpr narrow = *expression;
+    Value low = {0};
+    narrow.value_type = WASM_VALUE_I32;
+    /* Reuse checked packed-memory loads, then extend the resulting i32 pair. */
+    if (!lower_load(context, &narrow, &low) || !load_value(context, 1, low))
+      return false;
+    release(context, low);
+    if (!reserve_i64_value(context, &result) || !store_slot(context, result.slot, 1))
+      return false;
+    if (expression->is_signed) {
+      if (!emit(context, "  mov R2, R1") || !emit(context, "  shl R2, -31") ||
+          !emit(context, "  isub R1, R1") || !emit(context, "  isub R1, R2"))
+        return false;
+    } else if (!emit(context, "  mov R1, 0"))
+      return false;
+    if (!store_slot(context, result.high_slot, 1))
+      return false;
+    *value = result;
+    return true;
+  }
+
   if (!lower_expression(context, expression->children[0], &pointer) || !pointer.present)
     return false;
   result = pointer;
@@ -5609,7 +5631,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     *value = left;
     return true;
   case WASM_EXPR_LOAD:
-    if (expression->bytes == 8 && expression->value_type == WASM_VALUE_I64)
+    if (expression->value_type == WASM_VALUE_I64)
       return lower_i64_load(context, expression, value);
     return lower_load(context, expression, value);
   case WASM_EXPR_STORE:

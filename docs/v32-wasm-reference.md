@@ -398,6 +398,12 @@ checks the selector, loads the selected address, and transfers with Vircon32
 | `i32.store` | Splits an `i32` into four little-endian bytes and stores them at consecutive byte addresses. The address may be aligned or unaligned. |
 | `f32.load` | Reads four consecutive bytes at the calculated byte address and uses their unchanged 32-bit pattern as an `f32`. The address may be aligned or unaligned. |
 | `f32.store` | Writes the unchanged 32-bit pattern of an `f32` to four consecutive bytes. The address may be aligned or unaligned. |
+| `i64.load8_u` | Reads one byte and zero-extends it to an `i64`. |
+| `i64.load8_s` | Reads one byte and sign-extends bit 7 to an `i64`. |
+| `i64.load16_u` | Reads two little-endian bytes and zero-extends them to an `i64`. Every byte alignment is supported. |
+| `i64.load16_s` | Reads two little-endian bytes and sign-extends bit 15 to an `i64`. Every byte alignment is supported. |
+| `i64.load32_u` | Reads four little-endian bytes and zero-extends them to an `i64`. Every byte alignment is supported. |
+| `i64.load32_s` | Reads four little-endian bytes and sign-extends bit 31 to an `i64`. Every byte alignment is supported. |
 | `i64.load` | Reads eight consecutive little-endian bytes into a pair-valued i64. The address may be aligned or unaligned. |
 | `i64.store` | Writes a pair-valued i64 as eight consecutive little-endian bytes. The address may be aligned or unaligned. A statically aligned constant store may use a smaller direct two-word lowering. |
 | `memory.copy` | Copies `length` bytes from source byte address to destination byte address in the default linear memory. It is overlap-safe, like C `memmove`. |
@@ -452,7 +458,7 @@ for the current game-oriented profile.
 **Remaining i64 operations and ABI forms**
 
 Signed/unsigned division and remainder, bit counting (`i64.clz`, `i64.ctz`,
-`i64.popcnt`), narrow loads/stores, and most conversions are not implemented
+`i64.popcnt`), narrow stores, and most conversions are not implemented
 yet. Some are plausible pair-lowering candidates; division also needs careful
 handling of Wasm traps. Multi-value function returns remain unsupported.
 
