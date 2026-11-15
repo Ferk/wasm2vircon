@@ -1,4 +1,4 @@
-Wasm i32.clz
+Wasm f32.sqrt
 function 0
 expression path body
 unsupported unary operation

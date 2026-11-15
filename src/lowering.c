@@ -3689,6 +3689,74 @@ static bool lower_i64_eqz(Context *context, const WasmExpr *expression, Value *v
   return true;
 }
 
+/* Counts bits in R1 using only R1-R3. Population count sums parallel bit
+ * fields in a fixed number of operations; zero counts use a five-step binary
+ * search with an explicit all-zero case. SHL with a negative count is logical
+ * right shift on Vircon32. No tables, memory accesses or runtime calls. */
+static bool emit_word_bit_count(Context *context, WasmUnaryOp operation) {
+  if (operation == WASM_UNARY_I32_POPCNT) {
+    return emit(context, "  mov R2, R1") && emit(context, "  shl R2, -1") &&
+           emit(context, "  and R2, 0x55555555") && emit(context, "  isub R1, R2") &&
+           emit(context, "  mov R2, R1") && emit(context, "  shl R2, -2") &&
+           emit(context, "  and R2, 0x33333333") && emit(context, "  and R1, 0x33333333") &&
+           emit(context, "  iadd R1, R2") && emit(context, "  mov R2, R1") &&
+           emit(context, "  shl R2, -4") && emit(context, "  iadd R1, R2") &&
+           emit(context, "  and R1, 0x0F0F0F0F") && emit(context, "  imul R1, 0x01010101") &&
+           emit(context, "  shl R1, -24");
+  }
+
+  char done[64];
+  bool leading = operation == WASM_UNARY_I32_CLZ;
+  if (!fresh_label(context, "bit_count_done", done, sizeof(done)) ||
+      !emit(context, "  mov R2, 32") || !emit(context, "  jf R1, %s", done) ||
+      !emit(context, "  mov R2, 0"))
+    return false;
+  for (unsigned step = 16; step != 0; step >>= 1) {
+    char next[64];
+    uint32_t mask = leading ? UINT32_MAX << (32 - step) : (UINT32_C(1) << step) - 1;
+    if (!fresh_label(context, "bit_count_next", next, sizeof(next)) ||
+        !emit(context, "  mov R3, R1") || !emit(context, "  and R3, 0x%08X", mask) ||
+        !emit(context, "  jt R3, %s", next) || !emit(context, "  iadd R2, %u", step) ||
+        !emit(context, "  shl R1, %d", leading ? (int)step : -(int)step) || !emit_label(context, next))
+      return false;
+  }
+  return emit_label(context, done) && emit(context, "  mov R1, R2");
+}
+
+/* An i64 count is also an i64: its low word is in [0,64], its high word is
+ * zero. Evaluate the operand once and retain its two temporary slots. R4
+ * survives the word helper, holding either the first popcount or a 32-bit
+ * offset when the first examined word was zero. */
+static bool lower_i64_bit_count(Context *context, const WasmExpr *expression, Value *value) {
+  Value input = {0};
+  WasmUnaryOp operation = expression->unary_op;
+  if (!lower_expression(context, expression->children[0], &input) || !input.present ||
+      input.type != WASM_VALUE_I64 || !materialize_value(context, &input))
+    return false;
+  if (operation == WASM_UNARY_I64_POPCNT) {
+    if (!load_slot(context, 1, input.slot) || !emit_word_bit_count(context, WASM_UNARY_I32_POPCNT) ||
+        !emit(context, "  mov R4, R1") || !load_slot(context, 1, input.high_slot) ||
+        !emit_word_bit_count(context, WASM_UNARY_I32_POPCNT) || !emit(context, "  iadd R1, R4"))
+      return false;
+  } else {
+    char count[64];
+    bool leading = operation == WASM_UNARY_I64_CLZ;
+    if (!fresh_label(context, "i64_bit_count", count, sizeof(count)) || !emit(context, "  mov R4, 0") ||
+        !load_slot(context, 1, leading ? input.high_slot : input.slot) || !emit(context, "  jt R1, %s", count) ||
+        !emit(context, "  mov R4, 32") || !load_slot(context, 1, leading ? input.slot : input.high_slot) ||
+        !emit_label(context, count) ||
+        !emit_word_bit_count(context, leading ? WASM_UNARY_I32_CLZ : WASM_UNARY_I32_CTZ) ||
+        !emit(context, "  iadd R1, R4"))
+      return false;
+  }
+  if (!store_slot(context, input.slot, 1) || !emit(context, "  mov R1, 0") ||
+      !store_slot(context, input.high_slot, 1))
+    return false;
+  input.has_address_identity = false;
+  *value = input;
+  return true;
+}
+
 /* Rotates an i64 pair by the low six bits of the count, including word swaps
  * at 32 bits. A negative target SHL count means an unsigned right shift. */
 static bool emit_i64_rotate(Context *context, const Value *left, const Value *right, bool rotate_left) {
@@ -5449,6 +5517,9 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     release(context, left);
     return true;
   case WASM_EXPR_UNARY:
+    if (expression->unary_op == WASM_UNARY_I64_POPCNT || expression->unary_op == WASM_UNARY_I64_CLZ ||
+        expression->unary_op == WASM_UNARY_I64_CTZ)
+      return lower_i64_bit_count(context, expression, value);
     if (expression->unary_op == WASM_UNARY_I64_EQZ)
       return lower_i64_eqz(context, expression, value);
     if (expression->unary_op == WASM_UNARY_I32_WRAP_I64)
@@ -5471,7 +5542,11 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     input = left;
     if (!reserve_value_slot(context, &left) || !load_value(context, 1, input))
       return false;
-    if (expression->unary_op == WASM_UNARY_EQZ) {
+    if (expression->unary_op == WASM_UNARY_I32_POPCNT || expression->unary_op == WASM_UNARY_I32_CLZ ||
+        expression->unary_op == WASM_UNARY_I32_CTZ) {
+      if (!emit_word_bit_count(context, expression->unary_op))
+        return false;
+    } else if (expression->unary_op == WASM_UNARY_EQZ) {
       if (!emit(context, "  ieq R1, 0"))
         return false;
     } else if (expression->unary_op == WASM_UNARY_EXTEND8_S) {

@@ -262,6 +262,9 @@ count as shifting by zero, as required by Wasm.
 | `i32.and` | Computes a bitwise AND: each result bit is one only when the corresponding bits of both inputs are one. |
 | `i32.or` | Computes a bitwise OR: each result bit is one when either corresponding input bit is one. |
 | `i32.xor` | Computes a bitwise exclusive OR: each result bit is one when the corresponding input bits differ. |
+| `i32.popcnt` | Counts the one bits in the 32-bit input. The result is an `i32` from 0 to 32. |
+| `i32.clz` | Counts consecutive zero bits starting at bit 31. An all-zero input returns 32. |
+| `i32.ctz` | Counts consecutive zero bits starting at bit 0. An all-zero input returns 32. |
 | `i32.extend8_s` | Keeps the low eight bits, interprets bit 7 as a sign bit, and fills bits 8 through 31 with that sign. It converts an embedded signed byte to i32. |
 | `i32.extend16_s` | Keeps the low 16 bits, interprets bit 15 as a sign bit, and fills bits 16 through 31 with that sign. It converts an embedded signed 16-bit value to i32. |
 | `i32.eqz` | Returns `1` when its input is exactly zero; otherwise returns `0`. |
@@ -301,6 +304,9 @@ values (`1` or `0`).
 | `i64.and` | Computes a bitwise AND independently across the low and high words. |
 | `i64.or` | Computes a bitwise OR independently across the low and high words. |
 | `i64.xor` | Computes a bitwise exclusive OR independently across the low and high words. |
+| `i64.popcnt` | Counts the one bits across both words. The result is an `i64` from 0 to 64, with a zero high word. |
+| `i64.clz` | Counts consecutive zero bits starting at bit 63, continuing into the low word when the high word is zero. An all-zero input returns the `i64` value 64. |
+| `i64.ctz` | Counts consecutive zero bits starting at bit 0, continuing into the high word when the low word is zero. An all-zero input returns the `i64` value 64. |
 | `i64.shl` | Shifts the full 64-bit bit pattern left by the low six bits of the count, inserting zero bits on the right. |
 | `i64.shr_u` | Shifts the full 64-bit bit pattern right by the low six bits of the count, inserting zero bits on the left. |
 | `i64.shr_s` | Shifts the full 64-bit value right as a signed two's-complement number, copying its original bit 63 into newly opened high bits. |
@@ -457,17 +463,9 @@ for the current game-oriented profile.
 
 **Remaining i64 operations and ABI forms**
 
-Signed/unsigned division and remainder, bit counting (`i64.clz`, `i64.ctz`,
-`i64.popcnt`), narrow stores, and most conversions are not implemented
+Signed/unsigned division and remainder, narrow stores, and most conversions are not implemented
 yet. Some are plausible pair-lowering candidates; division also needs careful
 handling of Wasm traps. Multi-value function returns remain unsupported.
-
-**`i32.clz`, `i32.ctz`, and `i32.popcnt`**
-
-Vircon32 has no direct count-leading-zero, count-trailing-zero, or population
-count instruction. Each could be implemented by a generated helper routine,
-but it's currently not included because the helper's size and edge-case tests
-have not yet been justified by a supported application.
 
 **Other missing i32 conversions**
 

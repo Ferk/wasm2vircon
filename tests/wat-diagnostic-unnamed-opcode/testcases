@@ -1,4 +1,4 @@
-source=unsupported-clz.wat
+source=unsupported-sqrt.wat
 entry=__original_main
 outcome=reject
 error_expectations=expected.error

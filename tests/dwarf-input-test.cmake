@@ -85,7 +85,7 @@ execute_process(COMMAND "${TOOL}" --validate-only "${work}/unsupported.wasm" --e
 if(result EQUAL 0)
   message(FATAL_ERROR "unsupported DWARF fixture was unexpectedly accepted")
 endif()
-foreach(fragment IN ITEMS "Wasm i32.clz" "function" "fixture.zig:37:0" "expression path")
+foreach(fragment IN ITEMS "Wasm f32.sqrt" "function" "fixture.zig:37:0" "expression path")
   string(FIND "${unsupported_error}" "${fragment}" found)
   if(found EQUAL -1)
     message(FATAL_ERROR "source diagnostic is missing: ${fragment}\n${unsupported_error}")

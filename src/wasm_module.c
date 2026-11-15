@@ -411,12 +411,20 @@ static const char *unary_opcode(BinaryenOp op) {
     return "f32.trunc";
   if (op == BinaryenNearestFloat32())
     return "f32.nearest";
+  if (op == BinaryenSqrtFloat32())
+    return "f32.sqrt";
   if (op == BinaryenClzInt32())
     return "i32.clz";
   if (op == BinaryenCtzInt32())
     return "i32.ctz";
   if (op == BinaryenPopcntInt32())
     return "i32.popcnt";
+  if (op == BinaryenClzInt64())
+    return "i64.clz";
+  if (op == BinaryenCtzInt64())
+    return "i64.ctz";
+  if (op == BinaryenPopcntInt64())
+    return "i64.popcnt";
   return "unknown unary operation";
 }
 
@@ -1107,6 +1115,12 @@ static WasmExpr *convert_expression(BinaryenExpressionRef source, Diagnostics *d
     expression->value_type = convert_type(BinaryenExpressionGetType(source));
     expression->unary_op = op == BinaryenEqZInt32()                  ? WASM_UNARY_EQZ
                            : op == BinaryenEqZInt64()                ? WASM_UNARY_I64_EQZ
+                           : op == BinaryenPopcntInt32()             ? WASM_UNARY_I32_POPCNT
+                           : op == BinaryenClzInt32()                ? WASM_UNARY_I32_CLZ
+                           : op == BinaryenCtzInt32()                ? WASM_UNARY_I32_CTZ
+                           : op == BinaryenPopcntInt64()             ? WASM_UNARY_I64_POPCNT
+                           : op == BinaryenClzInt64()                ? WASM_UNARY_I64_CLZ
+                           : op == BinaryenCtzInt64()                ? WASM_UNARY_I64_CTZ
                            : op == BinaryenWrapInt64()               ? WASM_UNARY_I32_WRAP_I64
                            : op == BinaryenExtendSInt32()            ? WASM_UNARY_I64_EXTEND_I32_S
                            : op == BinaryenExtendUInt32()            ? WASM_UNARY_I64_EXTEND_I32_U
