@@ -3511,7 +3511,10 @@ static bool lower_load(Context *context, const WasmExpr *expression, Value *valu
 }
 /* Lowers a validated byte, halfword, or word Wasm store into packed-memory
  * operations. Halfword stores preserve every neighboring byte even when the
- * two-byte range crosses a Vircon32 word boundary. */
+ * two-byte range crosses a Vircon32 word boundary. Narrow i64 stores share
+ * this path: load_value reads their low word, packed stores retain only the
+ * requested bytes, and release discards the complete two-word input. Bounds
+ * cover the store width, after both operands have been evaluated. */
 static bool lower_store(Context *context, const WasmExpr *expression, Value *value) {
   Value pointer = {0}, input = {0};
   bool proven_aligned, cached_word_address, pointer_is_fast = false;
@@ -3525,6 +3528,14 @@ static bool lower_store(Context *context, const WasmExpr *expression, Value *val
   if ((!pointer_is_fast && !materialize_borrowed(context, &pointer)) ||
       !lower_expression(context, expression->children[1], &input) || !input.present)
     return false;
+  /* The saved address still has its old runtime value if evaluating the
+   * store value assigns its origin local. Do not attach new checked ranges
+   * or a cached R13 address to that local's replacement value. */
+  if (pointer.has_address_identity &&
+      (expression_assigns_local(expression->children[1], pointer.address_base_local) ||
+       (context->fast_scaled_index_active &&
+        expression_assigns_local(expression->children[1], context->fast_scaled_index_local))))
+    pointer.has_address_identity = false;
   cached_word_address = proven_aligned && has_cached_word_operand(context, pointer, expression->offset);
   if (!effective_address(context, pointer, expression->offset, expression->bytes, !cached_word_address) ||
       !load_value(context, 1, input))

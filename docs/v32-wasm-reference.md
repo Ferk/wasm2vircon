@@ -411,6 +411,9 @@ checks the selector, loads the selected address, and transfers with Vircon32
 | `i64.load32_u` | Reads four little-endian bytes and zero-extends them to an `i64`. Every byte alignment is supported. |
 | `i64.load32_s` | Reads four little-endian bytes and sign-extends bit 31 to an `i64`. Every byte alignment is supported. |
 | `i64.load` | Reads eight consecutive little-endian bytes into a pair-valued i64. The address may be aligned or unaligned. |
+| `i64.store8` | Stores the low eight bits of an i64 as one byte, preserving neighboring bytes. |
+| `i64.store16` | Stores the low 16 bits of an i64 as two little-endian bytes, including writes across a Vircon32 word boundary. Neighboring bytes are preserved. |
+| `i64.store32` | Stores the low 32 bits of an i64 as four little-endian bytes. The address may be aligned or unaligned. |
 | `i64.store` | Writes a pair-valued i64 as eight consecutive little-endian bytes. The address may be aligned or unaligned. A statically aligned constant store may use a smaller direct two-word lowering. |
 | `memory.copy` | Copies `length` bytes from source byte address to destination byte address in the default linear memory. It is overlap-safe, like C `memmove`. |
 | `memory.fill` | Writes `length` bytes at destination byte address. Each byte is the low eight bits of the supplied fill value. |
@@ -422,6 +425,11 @@ effective address: the dynamic address plus that constant byte offset is the
 address used by the operation. The Wasm `align` immediate is only an
 optimization hint; correctness never depends on the runtime address actually
 having that alignment.
+
+Narrow i64 stores discard the unused high bits without changing their source
+value. Every store evaluates its address and then its value before checking the
+complete written byte range. An out-of-bounds store traps before writing any
+bytes, including when its offset would wrap a 32-bit address.
 
 The frontend separately derives conservative alignment facts from constants,
 integer address arithmetic, locals, and structured control flow. A proven
@@ -463,7 +471,7 @@ for the current game-oriented profile.
 
 **Remaining i64 operations and ABI forms**
 
-Signed/unsigned division and remainder, narrow stores, and most conversions are not implemented
+Signed/unsigned division, remainder, and most conversions are not implemented
 yet. Some are plausible pair-lowering candidates; division also needs careful
 handling of Wasm traps. Multi-value function returns remain unsupported.
 

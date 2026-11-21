@@ -1,0 +1,4 @@
+source=trap.wat
+entry=main
+sim_commands=v32sim.commands
+sim_expectations=expected.sim

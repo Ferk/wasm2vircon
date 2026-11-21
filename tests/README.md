@@ -25,6 +25,10 @@ specific WAT or C/ROM case instead of only reporting an umbrella profile test.
 Optional simulator variants are registered separately when the v32sim path and
 BIOS are configured.
 
+WAT metadata may specify `profile_expectations=<file>` to check literal
+fragments in `--report-profile` output, for example the decoded opcode names
+of narrow loads and stores.
+
 For behavioral checks, configure an externally installed, recent `v32sim`
 and an official BIOS, then run the tests labeled `simulator`:
 

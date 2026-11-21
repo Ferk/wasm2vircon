@@ -379,7 +379,8 @@ static bool validate_expression(const WasmModule *module, const WasmFunction *fu
     if (!(((expression->bytes == 1 || expression->bytes == 2) && expression->value_type == WASM_VALUE_I32) ||
           (expression->bytes == 4 &&
            (expression->value_type == WASM_VALUE_I32 || expression->value_type == WASM_VALUE_F32)) ||
-          (expression->bytes == 8 && expression->value_type == WASM_VALUE_I64))) {
+          ((expression->bytes == 1 || expression->bytes == 2 || expression->bytes == 4 || expression->bytes == 8) &&
+           expression->value_type == WASM_VALUE_I64))) {
       validation_expression_error(diagnostics, function, expression, "unsupported store width or value type");
       return false;
     }

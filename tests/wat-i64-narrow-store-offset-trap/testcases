@@ -1,0 +1,4 @@
+source=trap.wat
+entry=main
+sim_commands=v32sim.commands
+sim_expectations=../wat-i64-narrow-store32-trap/expected.sim

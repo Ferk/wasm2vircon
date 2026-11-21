@@ -578,6 +578,28 @@ static const char *load_opcode(BinaryenExpressionRef source) {
   return "i32.load";
 }
 
+/* Names stores by their value type and byte width, including narrow i64
+ * stores whose source value still occupies two compiler words. */
+static const char *store_opcode(BinaryenExpressionRef source) {
+  uint32_t bytes = BinaryenStoreGetBytes(source);
+  if (BinaryenStoreGetValueType(source) == BinaryenTypeInt64()) {
+    if (bytes == 1)
+      return "i64.store8";
+    if (bytes == 2)
+      return "i64.store16";
+    if (bytes == 4)
+      return "i64.store32";
+    return "i64.store";
+  }
+  if (BinaryenStoreGetValueType(source) == BinaryenTypeFloat32())
+    return "f32.store";
+  if (bytes == 1)
+    return "i32.store8";
+  if (bytes == 2)
+    return "i32.store16";
+  return "i32.store";
+}
+
 /* Names core expression kinds that the restricted frontend does not lower. */
 /* Produces a useful opcode family name for unsupported Binaryen expressions. */
 static const char *unsupported_expression_opcode(BinaryenExpressionId id) {
@@ -919,13 +941,7 @@ static WasmExpr *convert_expression(BinaryenExpressionRef source, Diagnostics *d
     return expression;
   }
   if (id == BinaryenStoreId()) {
-    expression = new_expression(WASM_EXPR_STORE,
-                                BinaryenStoreGetBytes(source) == 8                           ? "i64.store"
-                                : BinaryenStoreGetBytes(source) == 1                         ? "i32.store8"
-                                : BinaryenStoreGetBytes(source) == 2                         ? "i32.store16"
-                                : BinaryenStoreGetValueType(source) == BinaryenTypeFloat32() ? "f32.store"
-                                                                                             : "i32.store",
-                                path, diagnostics);
+    expression = new_expression(WASM_EXPR_STORE, store_opcode(source), path, diagnostics);
     if (expression == NULL)
       return NULL;
     expression->bytes = BinaryenStoreGetBytes(source);

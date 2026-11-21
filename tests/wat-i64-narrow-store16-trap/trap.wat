@@ -1,0 +1,12 @@
+(module
+ (import "env" "vircon_gpu_set_drawing_point" (func $point (param i32 i32)))
+ (memory 1)
+ (func $value (result i64)
+  (call $point (i32.const 77) (i32.const 806))
+  (i64.const 0x1122334455667788))
+ (func $store (param $p i32)
+  (i64.store16 offset=4 align=1 (local.get $p) (call $value)))
+ (func (export "main")
+  (i32.store (i32.const 65532) (i32.const 0xa5a5a5a5))
+  (call $store (i32.const 65531))
+  (call $point (i32.const 99) (i32.const 806))))
