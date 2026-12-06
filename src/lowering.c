@@ -63,7 +63,7 @@ typedef struct Value {
 typedef struct Target {
   const char *wasm_name;
   char *label;
-  int result_slot;
+  Value result;
 } Target;
 /* One immutable cartridge-ROM table of V32 code addresses for a br_table. */
 typedef struct JumpTable {
@@ -314,7 +314,7 @@ static const char *find_target_label(const Context *context, const char *name) {
 }
 
 /* Pushes one structured-control target onto a growable compiler-owned stack. */
-static bool push_target(Context *context, const char *wasm_name, const char *label, int result_slot) {
+static bool push_target(Context *context, const char *wasm_name, const char *label, Value result) {
   Target *targets;
   char *label_copy;
   size_t capacity;
@@ -339,7 +339,7 @@ static bool push_target(Context *context, const char *wasm_name, const char *lab
     diagnostics_error(context->diagnostics, "out of memory recording a structured-control target");
     return false;
   }
-  context->targets[context->target_count++] = (Target){wasm_name, label_copy, result_slot};
+  context->targets[context->target_count++] = (Target){wasm_name, label_copy, result};
   return true;
 }
 
@@ -533,6 +533,14 @@ static bool load_value(Context *context, int reg, Value value) {
          : value.is_immediate ? emit(context, "  mov R%d, 0x%08X", reg, value.immediate)
                             : load_slot(context, reg, value.slot);
 }
+/* Copies a structured result into the frame slots shared by each incoming path. */
+static bool store_control_result(Context *context, Value result, Value source) {
+  if (!load_value(context, 1, source) || !store_slot(context, result.slot, 1))
+    return false;
+  return result.type != WASM_VALUE_I64 ||
+         (load_slot(context, 1, source.high_slot) && store_slot(context, result.high_slot, 1));
+}
+
 /* Reserves writable storage for an immediate, borrowed, or register value. */
 static bool reserve_value_slot(Context *context, Value *value) {
   int slot;
@@ -2490,7 +2498,7 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
   Target target;
   bool success;
 
-  if (!push_target(context, loop->name, label, 0))
+  if (!push_target(context, loop->name, label, (Value){0}))
     return false;
   if (!emit_label(context, label)) {
     target = pop_target(context);
@@ -5803,16 +5811,21 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
   case WASM_EXPR_BLOCK:
     {
     Value result = {0};
-    if (expression->name != NULL &&
-        (expression->value_type == WASM_VALUE_I32 || expression->value_type == WASM_VALUE_F32)) {
-      result.slot = temp_slot(context);
-      if (result.slot == 0)
-        return false;
-      result.present = true;
+    if (expression->name != NULL) {
+      if (expression->value_type == WASM_VALUE_I64) {
+        if (!reserve_i64_value(context, &result))
+          return false;
+      } else if (expression->value_type == WASM_VALUE_I32 || expression->value_type == WASM_VALUE_F32) {
+        result.slot = temp_slot(context);
+        if (result.slot == 0)
+          return false;
+        result.type = expression->value_type;
+        result.present = true;
+      }
     }
     if (expression->name != NULL) {
       if (!fresh_label(context, "block_end", label, sizeof(label)) ||
-          !push_target(context, expression->name, label, result.slot))
+          !push_target(context, expression->name, label, result))
         return false;
     }
     for (index = 0; index < expression->child_count; ++index) {
@@ -5827,7 +5840,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
      * this copy; placing the copy after the label would overwrite immediate
      * branch values with the syntactic fallthrough expression. */
     if (result.present) {
-      if (value->present && (!load_value(context, 1, *value) || !store_slot(context, result.slot, 1)))
+      if (value->present && !store_control_result(context, result, *value))
         return false;
       release(context, *value);
       *value = result;
@@ -5863,7 +5876,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     if (fast_path.valid)
       return lower_versioned_loop(context, expression, &fast_path, value);
     if (!fresh_label(context, "loop", label, sizeof(label)) ||
-        !push_target(context, expression->name, label, 0))
+        !push_target(context, expression->name, label, (Value){0}))
       return false;
     if (!emit_label(context, label) || !lower_expression(context, expression->children[0], value))
       return false;
@@ -5874,11 +5887,11 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
   case WASM_EXPR_BR: {
     const Target *branch_target = find_target(context, expression->name);
     const char *target = branch_target == NULL ? NULL : branch_target->label;
-    int result_slot = branch_target == NULL ? 0 : branch_target->result_slot;
+    Value result = branch_target == NULL ? (Value){0} : branch_target->result;
     if (expression->child_count == 1) {
-      if (result_slot == 0 ||
+      if (!result.present ||
           !lower_expression(context, expression->children[0], &left) || !left.present ||
-          !load_value(context, 1, left) || !store_slot(context, result_slot, 1))
+          !store_control_result(context, result, left))
         return false;
       release(context, left);
     }
@@ -5891,13 +5904,12 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     if (expression->child_count == 2) {
       const Target *branch_target = find_target(context, expression->name);
       const char *target = branch_target == NULL ? NULL : branch_target->label;
-      int result_slot = branch_target == NULL ? 0 : branch_target->result_slot;
-      if (target == NULL || result_slot == 0 || !lower_expression(context, expression->children[0], &left) ||
+      Value result = branch_target == NULL ? (Value){0} : branch_target->result;
+      if (target == NULL || !result.present || !lower_expression(context, expression->children[0], &left) ||
           !left.present || !materialize_borrowed(context, &left) ||
           !fresh_label(context, "br_if_fallthrough", end, sizeof(end)) ||
           !lower_condition_branch(context, expression->children[1], end, false) ||
-          !load_value(context, 1, left) || !store_slot(context, result_slot, 1) ||
-          !emit(context, "  jmp %s", target))
+          !store_control_result(context, result, left) || !emit(context, "  jmp %s", target))
         return false;
       if (!emit_label(context, end))
         return false;

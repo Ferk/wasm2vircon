@@ -285,11 +285,6 @@ static bool validate_expression(const WasmModule *module, const WasmFunction *fu
   case WASM_EXPR_NOP:
     return true;
   case WASM_EXPR_BLOCK:
-    if (expression->name != NULL && expression->value_type == WASM_VALUE_I64) {
-      validation_expression_error(diagnostics, function, expression, "i64 block results are unsupported");
-      return false;
-    }
-    /* Unnamed sequence blocks may pass their final i64 value to a function. */
     for (index = 0; index < expression->child_count; ++index)
       if (!validate_expression(module, function, expression->children[index], reachable, diagnostics))
         return false;
@@ -300,6 +295,9 @@ static bool validate_expression(const WasmModule *module, const WasmFunction *fu
         return false;
     return true;
   case WASM_EXPR_BR:
+    return expression->child_count == 0 ||
+           (expression->child_count == 1 &&
+            validate_expression(module, function, expression->children[0], reachable, diagnostics));
   case WASM_EXPR_UNREACHABLE:
   case WASM_EXPR_I32_CONST:
   case WASM_EXPR_I64_CONST:
