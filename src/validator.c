@@ -356,10 +356,24 @@ static bool validate_expression(const WasmModule *module, const WasmFunction *fu
     return expression->child_count == 1 &&
            validate_expression(module, function, expression->children[0], reachable, diagnostics);
   case WASM_EXPR_GLOBAL_GET:
-  case WASM_EXPR_GLOBAL_SET:
-    validation_expression_error(diagnostics, function, expression,
-                                "global '%s' is not the recognized __stack_pointer ABI global", expression->name);
-    return false;
+  case WASM_EXPR_GLOBAL_SET: {
+    const WasmGlobal *global = wasm_module_find_global(module, expression->name);
+    if (global == NULL || global->is_stack_pointer) {
+      validation_expression_error(diagnostics, function, expression, "unknown or invalid global '%s'", expression->name);
+      return false;
+    }
+    if (expression->kind == WASM_EXPR_GLOBAL_SET &&
+        (!global->is_mutable || expression->child_count != 1)) {
+      validation_expression_error(diagnostics, function, expression, "global '%s' cannot be assigned", expression->name);
+      return false;
+    }
+    if (expression->kind == WASM_EXPR_GLOBAL_GET && expression->child_count != 0) {
+      validation_expression_error(diagnostics, function, expression, "malformed global.get '%s'", expression->name);
+      return false;
+    }
+    return expression->kind == WASM_EXPR_GLOBAL_GET ||
+           validate_expression(module, function, expression->children[0], reachable, diagnostics);
+  }
   case WASM_EXPR_DROP:
     return expression->child_count == 1 &&
            validate_expression(module, function, expression->children[0], reachable, diagnostics);
@@ -637,15 +651,37 @@ bool validate_virconwasm_v1(const WasmModule *module, const char *entry_name, Va
     diagnostics_error(diagnostics, "declared Wasm memory maximum is invalid");
     return false;
   }
-  if (module->global_count != 0) {
-    if (module->global_count != 1 || !module->has_stack_pointer_global || !module->stack_pointer_global_is_valid) {
-      diagnostics_error(diagnostics, "only one defined mutable i32 __stack_pointer global "
-                                     "with an i32.const initializer is supported");
+  if (module->has_stack_pointer_global) {
+    if (!module->stack_pointer_global_is_valid) {
+      diagnostics_error(diagnostics, "__stack_pointer must be a defined mutable i32 global with an i32.const initializer");
       return false;
     }
     if ((uint64_t)module->stack_pointer_initial > memory_bytes || (module->stack_pointer_initial & 3u) != 0) {
       diagnostics_error(diagnostics, "__stack_pointer initializer must be a 4-byte-aligned "
                                      "byte offset within declared linear memory");
+      return false;
+    }
+  }
+  {
+    size_t mutable_count = 0;
+    for (index = 0; index < module->global_count; ++index) {
+      const WasmGlobal *global = &module->globals[index];
+      if (global->is_stack_pointer)
+        continue;
+      if (global->import_module[0] != '\0') {
+        diagnostics_error(diagnostics, "imported Wasm global '%s' is unsupported", global->name);
+        return false;
+      }
+      if ((global->type != WASM_VALUE_I32 && global->type != WASM_VALUE_F32) || !global->initializer_is_const) {
+        diagnostics_error(diagnostics, "global '%s' requires a constant i32 or f32 initializer", global->name);
+        return false;
+      }
+      if (global->is_mutable)
+        ++mutable_count;
+    }
+    if (mutable_count > VIRCON_WASM_GLOBAL_WORD_CAPACITY) {
+      diagnostics_error(diagnostics, "%zu mutable Wasm globals exceed the available compiler-owned RAM words",
+                        mutable_count);
       return false;
     }
   }

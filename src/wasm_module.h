@@ -205,6 +205,13 @@ typedef struct WasmExport {
   char *name, *value;
   bool is_function, is_global, is_table;
 } WasmExport;
+/* A decoded Wasm global. Defined scalar values are separate from linear memory. */
+typedef struct WasmGlobal {
+  char *name, *import_module;
+  WasmValueType type;
+  bool is_mutable, initializer_is_const, is_stack_pointer;
+  uint32_t initializer_bits;
+} WasmGlobal;
 /* An active or passive Wasm data segment in byte-addressed source memory. */
 typedef struct WasmDataSegment {
   uint32_t offset;
@@ -231,9 +238,10 @@ typedef struct WasmModule {
   uint32_t memory_initial_pages, memory_max_pages;
   size_t memory_count, table_count, global_count, element_segment_count;
   WasmTable *tables;
+  WasmGlobal *globals;
   bool table_initialization_supported;
   char *table_initialization_error;
-  /* The only global that can be accepted by the restricted opt-in ABI. */
+  /* The canonical linker stack-pointer global keeps dedicated ABI handling. */
   bool has_stack_pointer_global, stack_pointer_global_is_valid;
   uint32_t stack_pointer_initial;
   char *stack_pointer_name;
@@ -253,6 +261,8 @@ typedef enum WasmInputOptimization {
 /* Decodes a Wasm file after the selected in-process normalization profile. */
 bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, WasmModule *module,
                       Diagnostics *diagnostics);
+/* Resolves a decoded global by its module-internal name. */
+const WasmGlobal *wasm_module_find_global(const WasmModule *module, const char *name);
 /* Writes a Binaryen-decoded module inventory and complete printed Wasm text. */
 bool wasm_module_report_profile(const char *path, FILE *stream, Diagnostics *diagnostics);
 /* Releases every allocation owned by a decoded module. */

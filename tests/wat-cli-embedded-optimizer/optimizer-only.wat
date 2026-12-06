@@ -2,7 +2,7 @@
 ;; optimizer may remove that function; compiler-owned legalization must not
 ;; discard functions merely because they are currently unreachable.
 (module
-  (global $linker_scaffold (mut i32) (i32.const 7))
+  (global $linker_scaffold (mut f64) (f64.const 7))
   (memory 1)
   (func $main (result i32)
     (i32.const 0))

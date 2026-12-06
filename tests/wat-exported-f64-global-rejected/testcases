@@ -1,5 +1,6 @@
 source=exported-global.wat
 entry=main
+wasm_as_options=--debuginfo
 outcome=reject
 skip_input_optimization=true
 error_expectations=expected.error

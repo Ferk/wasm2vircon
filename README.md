@@ -237,10 +237,19 @@ Raw linked Wasm is accepted through compiler-owned linker-artifact
 legalization. Do not feed arbitrary Wasm modules to the compiler and expect
 them to work.
 
-Most applications should continue to avoid Wasm globals. The compiler accepts
-the one canonical mutable `__stack_pointer` global which normal Clang local
-aggregates can make `wasm-ld` retain. This narrow ABI exception does not
-support application globals or arbitrary Wasm global access.
+The compiler accepts defined scalar `i32` and `f32` Wasm globals with constant
+initializers. Immutable globals lower to immediate values. Mutable globals
+occupy one compiler-owned Vircon32 RAM word each, starting at word 999997 and
+descending; startup initializes them before calling the entry function. This
+storage is separate from Wasm linear memory, so a `global.get` value is not a
+pointer to the global's physical word. The canonical `__stack_pointer` keeps
+its dedicated compiler control word. Imported globals, other value types, and
+nonconstant initializers remain unsupported.
+
+A Wasm export of an immutable address global remains visible in
+`--report-profile` as module metadata. The generated ROM does not expose Wasm
+exports to the host; an exported byte address still refers to Wasm linear
+memory and must be interpreted using the documented byte-to-word mapping.
 
 Write the program entry point as `void main(void)`, matching the official
 Vircon C convention. The example exports `main`; adapt its `wasm-ld --export`

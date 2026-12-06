@@ -1,6 +1,7 @@
 # This fixture is accepted only when in-process Binaryen cleanup is enabled.
 source=optimizer-only.wat
 entry=main
+wasm_as_options=--debuginfo
 cli_inspection=embedded_optimizer
 cli_only=true
 cli_skip_error_expectations=expected.error

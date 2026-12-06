@@ -98,6 +98,12 @@ bool wasm_module_legalize_linker_artifacts(WasmModule *module, Diagnostics *diag
   }
 
   if (!uses_global && !has_exported_kind(module, true)) {
+    for (index = 0; index < module->global_count; ++index) {
+      free(module->globals[index].name);
+      free(module->globals[index].import_module);
+    }
+    free(module->globals);
+    module->globals = NULL;
     module->global_count = 0;
     module->has_stack_pointer_global = false;
     module->stack_pointer_global_is_valid = false;

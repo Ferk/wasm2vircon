@@ -1,5 +1,5 @@
 (module
-  (global $state (mut i32) (i32.const 7))
+  (global $state (mut f64) (f64.const 7))
   (memory 1)
   (export "state" (global $state))
   (func $main (result i32)

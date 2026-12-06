@@ -38,16 +38,19 @@ details, not a general-purpose import mechanism.
 ### Modules, functions, imports, and exports
 
 A `.wasm` file is a **module**. It can contain functions, static data, a
-linear-memory declaration, imports, and exports.
+linear-memory declaration, globals, imports, and exports.
 
 - An **import** is a function supplied by the target platform. For example,
   the public C `clear_screen` helper ultimately calls a private import that
   lowers to Vircon GPU operations.
 - A **defined function** has a Wasm body. Normal C functions compile this way;
   they are not interpreted at runtime.
+- A **global** is a value belonging to the module rather than to one function.
+  A mutable global can change during execution; an immutable global cannot.
 - An **export** makes an internal function discoverable by name. The default
   application entry export is `main`, matching the official Vircon C entry
-  convention.
+  convention. Wasm can also export a global, but the generated cartridge does
+  not provide a Wasm export interface at runtime.
 
 VirconWasm translates direct defined calls and a fixed allowlist of `env.*`
 platform imports. An arbitrary unresolved import is rejected; it is never
@@ -89,7 +92,7 @@ direct fallthrough expression is an unconditional branch to that same loop,
 which proves the loop cannot normally yield a value.
 
 This is not a general optimizer: it does not remove unused functions, preserve
-arbitrary globals, mutate tables, or accept ordinary value-producing loops.
+unsupported globals, mutate tables, or accept ordinary value-producing loops.
 It runs whether or not optional input optimization was requested.
 
 ### Stack-machine expressions
@@ -139,11 +142,13 @@ export:
   parameters and an `i32`, `f32`, `i64`, or void result;
 - active data segments with a constant `i32` offset in the default memory.
 
-The only global exception is automatic linker stack support. The compiler
-accepts exactly one mutable `i32` global named `__stack_pointer`, with a
-constant, four-byte-aligned initial byte offset inside the declared Wasm
-memory. It exists for frontends that need automatic aggregates. It does not
-enable general globals or arbitrary global access.
+Defined `i32` and `f32` globals are supported when their initializer is a
+constant of the same type. Immutable globals can be read; mutable globals can
+be read and written. Imported globals, other value types, and nonconstant
+initializers are rejected. The special mutable `i32` global named
+`__stack_pointer` must have a constant, four-byte-aligned initial **byte
+offset** inside the declared Wasm memory. It exists for frontends that need
+automatic aggregates and uses dedicated compiler state.
 
 ## Memory model
 
@@ -173,14 +178,19 @@ normally choose a minimum large enough for static data and their initial Wasm
 stack; programs do not necessarily start with one page. wasm2vircon preserves
 that declaration and tracks successful `memory.grow` operations up to the
 target limit. It does not reserve a named record area or assign a purpose to
-physical RAM outside linear memory.
+physical RAM outside linear memory; the low five words are simply kept clear
+of compiler-owned state.
 
 The read-only physical-RAM API is separate from Wasm pointers. Generated
-startup leaves physical words `0..999,997` untouched. Compiler state occupies
-words `999,998` and `999,999`, linear memory begins at `1,000,000`, and the
-upper reserved region holds the native call stack. A cooperating environment
-may define its own data layout in an otherwise untouched low word range; the
-compiler only performs bounds-checked raw reads and does not interpret it.
+startup leaves physical words `0..4` untouched. Each declared mutable scalar
+global uses one word, beginning at `999,997` and descending, with validation
+preventing allocation below word `5`. The current page count occupies word
+`999,998`, the dedicated `__stack_pointer` state occupies word `999,999`, and
+linear memory begins at `1,000,000`. The upper reserved region holds the native
+call stack. A cooperating environment may define its own data layout in an
+untouched low word range. The physical-RAM API performs bounds-checked reads
+without interpreting that data. Any low words used by mutable globals are
+compiler-owned, even though they are outside Wasm linear memory.
 
 At cartridge startup, active data segments are packed into little-endian target
 words and copied into writable RAM. This preserves writable C static data and
@@ -192,6 +202,14 @@ The compiler stores the current page count at reserved Vircon RAM word
 `999,998`, outside Wasm linear memory and below the separate Wasm stack-pointer
 state at word `999,999`. It initializes that count before the entry function.
 This state is an implementation detail, not a C or Wasm pointer.
+
+Startup also initializes every declared mutable scalar global before the entry
+function. Immutable globals need no RAM word: their constant bits are used
+directly when read. A Wasm global is distinct from an object in linear memory;
+its name or export does not give C code a pointer to its target word. An
+exported constant containing a Wasm byte address still uses the byte-offset
+mapping above. `--report-profile` can show that Wasm export as input metadata,
+but it does not create a ROM-level export for an emulator or frontend.
 
 ## Supported instructions
 
@@ -216,6 +234,8 @@ false.
 | `local.get` | Reads one function parameter or local variable. Its result has that local's declared supported type: `i32`, `f32`, or `i64`. |
 | `local.set` | Evaluates one value and writes it into a function parameter/local slot. It has no result. |
 | `local.tee` | Evaluates one value, writes it into a local slot, and returns that same value. A compiler uses it to save a calculation while continuing to use it. |
+| `global.get` | Reads a defined `i32` or `f32` module global. An immutable global supplies its constant initializer; a mutable global reads its current value from compiler-owned RAM. |
+| `global.set` | Evaluates a value and writes it to a defined mutable `i32` or `f32` module global. It produces no result. Immutable and imported globals cannot be assigned. |
 | `drop` | Evaluates one supported value and discards its result. Side effects of the evaluated expression still occur. |
 | `select` returning `i32` | Evaluates two `i32` alternatives and an `i32` condition. It returns the first when the condition is nonzero, otherwise the second. Both alternatives are evaluated first. |
 | `select` returning `f32` | The same conditional-value operation for two `f32` alternatives. The condition is still an `i32`, and both float alternatives are evaluated first. |
@@ -550,13 +570,15 @@ more runtime machinery than the current static-data model needs.
 would turn the currently immutable compile-time function mapping into runtime
 state and require another lowering strategy.
 
-**Arbitrary globals**
+**Other global forms**
 
-The only accepted exception is the canonical mutable i32 `__stack_pointer`
-linker global used by some frontends for automatic aggregates. General globals
-need explicit static initialization, mutability, and address/lifetime rules at
-the frontend boundary. They are intentionally not enabled merely to accept
-linker artifacts.
+Defined, constant-initialized `i32` and `f32` globals and their `global.get` /
+`global.set` uses work as described above. Imported globals would require a
+host value interface; `i64`, reference, and other global types need additional
+storage/value rules; nonconstant initializers require an initialization
+dependency policy. These forms are not currently supported. The canonical
+`__stack_pointer` is handled separately because it holds a Wasm byte offset
+used by frontend-generated stack code.
 
 ### Host/runtime facilities
 

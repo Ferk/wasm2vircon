@@ -19,6 +19,12 @@
 /* Tracks the current Wasm linear-memory length in 64 KiB pages. It is
  * compiler-owned state, deliberately outside the byte-addressed memory. */
 #define VIRCON_WASM_MEMORY_PAGES_WORD (VIRCON_RESERVED_LOW_WORDS - 2u)
+/* Ordinary mutable Wasm globals occupy only the words actually declared by a
+ * module, descending below the two compiler control words. Keep the low boot
+ * record words available to cartridge/BIOS cooperation. */
+#define VIRCON_WASM_GLOBAL_MIN_WORD 5u
+#define VIRCON_WASM_GLOBAL_FIRST_WORD (VIRCON_WASM_MEMORY_PAGES_WORD - 1u)
+#define VIRCON_WASM_GLOBAL_WORD_CAPACITY (VIRCON_WASM_MEMORY_PAGES_WORD - VIRCON_WASM_GLOBAL_MIN_WORD)
 #define VIRCON_LINEAR_MEMORY_BASE VIRCON_RESERVED_LOW_WORDS
 #define VIRCON_LINEAR_MEMORY_LIMIT (VIRCON_RAM_WORDS - VIRCON_RESERVED_HIGH_WORDS)
 #define VIRCON_LINEAR_MEMORY_WORDS (VIRCON_LINEAR_MEMORY_LIMIT - VIRCON_LINEAR_MEMORY_BASE)

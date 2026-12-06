@@ -1,0 +1,5 @@
+source=unsupported-global.wat
+entry=entry
+wasm_as_options=--debuginfo
+outcome=reject
+error_expectations=expected.error

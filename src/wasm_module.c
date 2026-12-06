@@ -906,6 +906,7 @@ static WasmExpr *convert_expression(BinaryenExpressionRef source, Diagnostics *d
     expression->name = copy_string(name);
     if (expression->name == NULL)
       goto fail;
+    expression->value_type = convert_type(BinaryenExpressionGetType(source));
     return expression;
   }
   if (id == BinaryenGlobalSetId()) {
@@ -1644,35 +1645,55 @@ static const char *exported_function_name(const WasmModule *module, const char *
   return NULL;
 }
 
-/* Records the narrow, linker-defined stack-pointer global if its declaration is
- * valid. */
-/* Recognizes the single documented linker stack-pointer global exception. */
-static bool read_stack_pointer_global(BinaryenModuleRef source, WasmModule *module, Diagnostics *diagnostics) {
-  BinaryenGlobalRef global;
-  BinaryenExpressionRef initializer;
-  const char *name, *import_module;
-
-  if (module->global_count != 1)
-    return true;
-  global = BinaryenGetGlobalByIndex(source, 0);
-  name = BinaryenGlobalGetName(global);
-  if (name == NULL || strcmp(name, "__stack_pointer") != 0)
-    return true;
-  module->has_stack_pointer_global = true;
-  import_module = BinaryenGlobalImportGetModule(global);
-  initializer = BinaryenGlobalGetInitExpr(global);
-  if (!BinaryenGlobalIsMutable(global) || BinaryenGlobalGetType(global) != BinaryenTypeInt32() ||
-      (import_module != NULL && import_module[0] != '\0') || initializer == NULL ||
-      BinaryenExpressionGetId(initializer) != BinaryenConstId() ||
-      BinaryenExpressionGetType(initializer) != BinaryenTypeInt32())
-    return true;
-  module->stack_pointer_name = copy_string(name);
-  if (module->stack_pointer_name == NULL) {
-    diagnostics_error(diagnostics, "out of memory recording Wasm stack-pointer global");
+/* Copies scalar global declarations before decoding expressions that use them. */
+static bool read_globals(BinaryenModuleRef source, WasmModule *module, Diagnostics *diagnostics) {
+  size_t index;
+  module->global_count = BinaryenGetNumGlobals(source);
+  module->globals = calloc(module->global_count, sizeof(*module->globals));
+  if (module->global_count != 0 && module->globals == NULL) {
+    diagnostics_error(diagnostics, "out of memory recording Wasm globals");
     return false;
   }
-  module->stack_pointer_initial = (uint32_t)BinaryenConstGetValueI32(initializer);
-  module->stack_pointer_global_is_valid = true;
+  for (index = 0; index < module->global_count; ++index) {
+    BinaryenGlobalRef source_global = BinaryenGetGlobalByIndex(source, index);
+    BinaryenExpressionRef initializer = BinaryenGlobalGetInitExpr(source_global);
+    const char *name = BinaryenGlobalGetName(source_global);
+    const char *import_module = BinaryenGlobalImportGetModule(source_global);
+    WasmGlobal *global = &module->globals[index];
+    global->name = copy_string(name != NULL ? name : "");
+    global->import_module = copy_string(import_module != NULL ? import_module : "");
+    if (global->name == NULL || global->import_module == NULL) {
+      diagnostics_error(diagnostics, "out of memory recording Wasm global %zu", index);
+      return false;
+    }
+    global->type = convert_type(BinaryenGlobalGetType(source_global));
+    global->is_mutable = BinaryenGlobalIsMutable(source_global);
+    global->is_stack_pointer = strcmp(global->name, "__stack_pointer") == 0;
+    if (initializer != NULL && BinaryenExpressionGetId(initializer) == BinaryenConstId() &&
+        BinaryenExpressionGetType(initializer) == BinaryenGlobalGetType(source_global)) {
+      if (global->type == WASM_VALUE_I32) {
+        global->initializer_bits = (uint32_t)BinaryenConstGetValueI32(initializer);
+        global->initializer_is_const = true;
+      } else if (global->type == WASM_VALUE_F32) {
+        float initial = BinaryenConstGetValueF32(initializer);
+        memcpy(&global->initializer_bits, &initial, sizeof(initial));
+        global->initializer_is_const = true;
+      }
+    }
+    if (global->is_stack_pointer) {
+      module->has_stack_pointer_global = true;
+      if (global->is_mutable && global->type == WASM_VALUE_I32 && global->import_module[0] == '\0' &&
+          global->initializer_is_const) {
+        module->stack_pointer_name = copy_string(global->name);
+        if (module->stack_pointer_name == NULL) {
+          diagnostics_error(diagnostics, "out of memory recording Wasm stack-pointer global");
+          return false;
+        }
+        module->stack_pointer_initial = global->initializer_bits;
+        module->stack_pointer_global_is_valid = true;
+      }
+    }
+  }
   return true;
 }
 
@@ -1956,9 +1977,8 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     goto fail;
   if (!read_tables(source, module, diagnostics))
     goto fail;
-  module->global_count = BinaryenGetNumGlobals(source);
   module->data_segment_count = BinaryenGetNumDataSegments(source);
-  if (!read_stack_pointer_global(source, module, diagnostics))
+  if (!read_globals(source, module, diagnostics))
     goto fail;
   module->export_count = BinaryenGetNumExports(source);
   module->exports = calloc(module->export_count, sizeof(*module->exports));
@@ -2074,6 +2094,11 @@ void wasm_module_dispose(WasmModule *module) {
       free(module->exports[index].name);
       free(module->exports[index].value);
     }
+  if (module->globals != NULL)
+    for (index = 0; index < module->global_count; ++index) {
+      free(module->globals[index].name);
+      free(module->globals[index].import_module);
+    }
   if (module->data_segments != NULL)
     for (index = 0; index < module->data_segment_count; ++index)
       free(module->data_segments[index].bytes);
@@ -2087,6 +2112,7 @@ void wasm_module_dispose(WasmModule *module) {
     }
   free(module->functions);
   free(module->exports);
+  free(module->globals);
   free(module->stack_pointer_name);
   free(module->data_segments);
   free(module->tables);
@@ -2100,6 +2126,17 @@ const WasmTable *wasm_module_find_table(const WasmModule *module, const char *na
   for (index = 0; index < module->table_count; ++index)
     if (name != NULL && strcmp(module->tables[index].name, name) == 0)
       return &module->tables[index];
+  return NULL;
+}
+
+/* Resolves a global without exposing Binaryen references past the frontend. */
+const WasmGlobal *wasm_module_find_global(const WasmModule *module, const char *name) {
+  size_t index;
+  if (name == NULL)
+    return NULL;
+  for (index = 0; index < module->global_count; ++index)
+    if (strcmp(module->globals[index].name, name) == 0)
+      return &module->globals[index];
   return NULL;
 }
 

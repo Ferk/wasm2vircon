@@ -24,6 +24,20 @@
 /* Keep common small calls allocation-free; this is not an ABI arity limit. */
 #define INLINE_CALL_ARGUMENTS 4u
 
+/* Places only declared mutable globals below the compiler's two control
+ * words. Immutable globals need no RAM and do not consume an address. */
+static uint32_t mutable_global_word(const WasmModule *module, const WasmGlobal *target) {
+  size_t index, preceding = 0;
+  for (index = 0; index < module->global_count; ++index) {
+    const WasmGlobal *global = &module->globals[index];
+    if (global == target)
+      return VIRCON_WASM_GLOBAL_FIRST_WORD - (uint32_t)preceding;
+    if (global->is_mutable && !global->is_stack_pointer)
+      ++preceding;
+  }
+  return 0;
+}
+
 /* One compiler value. Scalars may remain immediate; stored i64 values occupy
  * consecutive low/high frame slots. */
 typedef struct Value {
@@ -5527,6 +5541,40 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
       return false;
     release(context, left);
     return true;
+  case WASM_EXPR_GLOBAL_GET: {
+    const WasmGlobal *global = wasm_module_find_global(context->validated->module, expression->name);
+    uint32_t address;
+    if (global == NULL)
+      return false;
+    if (!global->is_mutable) {
+      value->immediate = global->initializer_bits;
+      value->type = global->type;
+      value->present = true;
+      value->is_immediate = true;
+      return true;
+    }
+    address = mutable_global_word(context->validated->module, global);
+    if (context->preferred_result_register >= 0) {
+      if (!emit(context, "  mov R%d, [%u]", context->preferred_result_register, address))
+        return false;
+      return retain_result_register(context, value, global->type);
+    }
+    value->slot = temp_slot(context);
+    if (value->slot == 0 || !emit(context, "  mov R1, [%u]", address) || !store_slot(context, value->slot, 1))
+      return false;
+    value->type = global->type;
+    value->present = true;
+    return true;
+  }
+  case WASM_EXPR_GLOBAL_SET: {
+    const WasmGlobal *global = wasm_module_find_global(context->validated->module, expression->name);
+    if (global == NULL || !lower_expression(context, expression->children[0], &left) || !left.present ||
+        !load_value(context, 1, left) ||
+        !emit(context, "  mov [%u], R1", mutable_global_word(context->validated->module, global)))
+      return false;
+    release(context, left);
+    return true;
+  }
   case WASM_EXPR_UNARY:
     if (expression->unary_op == WASM_UNARY_I64_POPCNT || expression->unary_op == WASM_UNARY_I64_CLZ ||
         expression->unary_op == WASM_UNARY_I64_CTZ)
@@ -5888,10 +5936,6 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     return true;
   case WASM_EXPR_UNREACHABLE:
     return emit(context, "  jmp __wasm_trap");
-  case WASM_EXPR_GLOBAL_GET:
-  case WASM_EXPR_GLOBAL_SET:
-    diagnostics_error(context->diagnostics, "internal error: unsupported global passed validation");
-    return false;
   }
   diagnostics_error(context->diagnostics, "internal error: unhandled Wasm expression");
   return false;
@@ -6094,10 +6138,18 @@ bool lower_module_to_vircon_ir(const ValidatedModule *validated, VirconIrProgram
   if (!emit_label(&startup, "__wasm_entry") || !initialize_data(validated, &startup) ||
       !emit(&startup, "  mov R1, %u", validated->module->memory_initial_pages) ||
       !emit(&startup, "  mov [%u], R1", VIRCON_WASM_MEMORY_PAGES_WORD) ||
-      (validated->module->global_count != 0 &&
+      (validated->module->has_stack_pointer_global &&
        (!emit(&startup, "  mov R1, 0x%08X", validated->module->stack_pointer_initial) ||
-        !emit(&startup, "  mov [%u], R1", VIRCON_WASM_STACK_POINTER_WORD))) ||
-      !emit(&startup, "  call %s", entry_label) || !emit(&startup, "  hlt") || !emit_label(&startup, "__wasm_trap") ||
+        !emit(&startup, "  mov [%u], R1", VIRCON_WASM_STACK_POINTER_WORD))))
+    return false;
+  for (index = 0; index < validated->module->global_count; ++index) {
+    const WasmGlobal *global = &validated->module->globals[index];
+    if (global->is_mutable && !global->is_stack_pointer &&
+        (!emit(&startup, "  mov R1, 0x%08X", global->initializer_bits) ||
+         !emit(&startup, "  mov [%u], R1", mutable_global_word(validated->module, global))))
+      return false;
+  }
+  if (!emit(&startup, "  call %s", entry_label) || !emit(&startup, "  hlt") || !emit_label(&startup, "__wasm_trap") ||
       !emit(&startup, "  hlt  ; Wasm memory/unreachable trap"))
     return false;
   for (index = 0; index < validated->module->function_count; ++index) {
