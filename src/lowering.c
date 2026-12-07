@@ -3410,12 +3410,26 @@ static void record_cached_word_address(Context *context, Value pointer, uint32_t
   context->target_word_address_offset = pointer.address_offset + offset;
 }
 
+/* Resolves an aligned word already in bounds at the initial memory size.
+ * Memory growth cannot invalidate the address. Widen before testing the memarg. */
+static bool constant_word_address(const Context *context, Value pointer, uint32_t offset, uint32_t *word) {
+  uint64_t address = (uint64_t)pointer.immediate + offset;
+  if (!pointer.is_immediate || (address & 3u) != 0 || address + 4 > context->memory_bytes)
+    return false;
+  if (word != NULL)
+    *word = LINEAR_BASE + (uint32_t)(address / 4);
+  return true;
+}
+
 /* Loads an i32 at the already checked Wasm byte address in R2. */
 static bool load_i32_at_r2(Context *context, int result_register, bool proven_aligned,
                            Value pointer, uint32_t offset) {
   char aligned[64], done[64];
   char operand[48];
   if (proven_aligned) {
+    uint32_t word;
+    if (constant_word_address(context, pointer, offset, &word))
+      return emit(context, "  mov R%d, [%u]", result_register, word);
     if (find_cached_word_operand(context, pointer, offset, operand, sizeof(operand)))
       return emit(context, "  mov R%d, %s", result_register, operand);
     if (!emit(context, "  shl R2, -2") || !emit(context, "  iadd R2, %u", LINEAR_BASE))
@@ -3451,6 +3465,9 @@ static bool store_i32_at_r2(Context *context, int value_register, bool proven_al
   char aligned[64], done[64];
   char operand[48];
   if (proven_aligned) {
+    uint32_t word;
+    if (constant_word_address(context, pointer, offset, &word))
+      return emit(context, "  mov [%u], R%d", word, value_register);
     if (find_cached_word_operand(context, pointer, offset, operand, sizeof(operand)))
       return emit(context, "  mov %s, R%d", operand, value_register);
     if (!emit(context, "  shl R2, -2") || !emit(context, "  iadd R2, %u", LINEAR_BASE))
@@ -3493,7 +3510,8 @@ static bool lower_load(Context *context, const WasmExpr *expression, Value *valu
   if (!(proven_aligned && make_fast_word_pointer(context, expression->children[0], expression->offset, &pointer)) &&
       (!lower_expression(context, expression->children[0], &pointer) || !pointer.present))
     return false;
-  cached_word_address = proven_aligned && has_cached_word_operand(context, pointer, expression->offset);
+  cached_word_address = proven_aligned && (constant_word_address(context, pointer, expression->offset, NULL) ||
+                                           has_cached_word_operand(context, pointer, expression->offset));
   result = pointer;
   if (!reserve_value_slot(context, &result) ||
       !effective_address(context, pointer, expression->offset, expression->bytes, !cached_word_address))
@@ -3558,7 +3576,8 @@ static bool lower_store(Context *context, const WasmExpr *expression, Value *val
        (context->fast_scaled_index_active &&
         expression_assigns_local(expression->children[1], context->fast_scaled_index_local))))
     pointer.has_address_identity = false;
-  cached_word_address = proven_aligned && has_cached_word_operand(context, pointer, expression->offset);
+  cached_word_address = proven_aligned && (constant_word_address(context, pointer, expression->offset, NULL) ||
+                                           has_cached_word_operand(context, pointer, expression->offset));
   if (!effective_address(context, pointer, expression->offset, expression->bytes, !cached_word_address) ||
       !load_value(context, 1, input))
     return false;

@@ -1,4 +1,4 @@
-mov R1, [R2]
+mov R1, [1000000]
 mov [BP-1], R1
 mov R1, 0x0000000B
 mov [SP+0], R1
