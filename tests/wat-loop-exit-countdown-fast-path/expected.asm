@@ -6,3 +6,6 @@ __wasm_loop_join_
 idiv R4, 8
 iadd R13, 2
 jt R1, __wasm_trap
+iadd R11, 0x00000008
+iadd R9, 0xFFFFFFFF
+__wasm_countdown_continue_

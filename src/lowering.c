@@ -112,6 +112,7 @@ typedef struct LoopFastPath {
   const char *rejection_reason;
   bool use_word_pointer;
   bool promote_loop_locals;
+  const WasmExpr *countdown_exit;
   bool needs_alignment_guard;
   bool has_invariant_loaded_base;
   uint32_t base_local, counter_local, stride;
@@ -208,6 +209,7 @@ typedef struct Context {
    * locals in R11 and R9. Only the fast copy uses these values; it flushes
    * them once on ordinary loop exit before joining the checked copy. */
   bool fast_loop_locals_active;
+  const WasmExpr *fast_loop_countdown_exit;
   uint32_t fast_loop_base_local;
   uint32_t fast_loop_counter_local;
   int preferred_result_register;
@@ -1252,6 +1254,8 @@ typedef struct LoopScan {
   bool unhandled_store;
   bool has_linear_memory_clobbering_import;
   bool has_backedge;
+  const WasmExpr *body;
+  const WasmExpr *countdown_exit;
   const WasmExpr *unconditional_backedge;
   const WasmExpr *conditional_backedge;
   const WasmExpr *scaled_index_update;
@@ -1568,7 +1572,7 @@ static bool parse_exit_countdown_backedge(LoopScan *scan, const WasmExpr *body) 
   scan->counter_local = decrement->index;
   scan->trip_kind = LOOP_TRIP_COUNTDOWN;
   scan->bound_kind = LOOP_BOUND_NONE;
-  scan->register_promotion_safe = false;
+  scan->countdown_exit = exit_branch;
   return true;
 }
 
@@ -1842,11 +1846,12 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
     return;
   }
   if (expression->kind == WASM_EXPR_RETURN ||
-      (expression->kind == WASM_EXPR_BR && expression != scan->unconditional_backedge) ||
       expression->kind == WASM_EXPR_BR_TABLE ||
-      (expression->kind == WASM_EXPR_BR_IF &&
-       (expression->name == NULL || scan->loop_name == NULL ||
-        strcmp(expression->name, scan->loop_name) != 0)) ||
+      ((expression->kind == WASM_EXPR_BR || expression->kind == WASM_EXPR_BR_IF) &&
+       expression != scan->unconditional_backedge && expression != scan->countdown_exit &&
+       (expression->name == NULL ||
+        (strcmp(expression->name, scan->loop_name) != 0 &&
+         !loop_body_defines_label(scan->body, expression->name)))) ||
       (expression->kind == WASM_EXPR_BINARY &&
        (expression->binary_op == WASM_BINARY_DIV_U ||
         expression->binary_op == WASM_BINARY_REM_U)))
@@ -2127,7 +2132,9 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
   if (!parse_top_tested_backedge(&scan, loop->children[0]) &&
       !parse_exit_countdown_backedge(&scan, loop->children[0]))
     parse_trailing_counted_backedge(&scan, loop->children[0]);
-  scan_versionable_loop(&scan, loop->children[0]);
+  scan.body = loop->children[0];
+  scan_versionable_loop(&scan, scan.body);
+  plan.countdown_exit = scan.countdown_exit;
   if (scan.rejected) {
     plan.rejection_reason = scan.rejection_reason != NULL ? scan.rejection_reason : "unsupported control flow";
     goto done;
@@ -2527,6 +2534,7 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
     context->fast_bound_kind = plan->bound_kind;
     context->fast_bound_value = plan->bound_value;
     context->fast_loop_locals_active = plan->promote_loop_locals;
+    context->fast_loop_countdown_exit = plan->promote_loop_locals ? plan->countdown_exit : NULL;
     context->fast_loop_base_local = plan->base_local;
     context->fast_loop_counter_local = plan->counter_local;
   } else if (plan->checked_copy_reuses_memory_bound) {
@@ -2535,7 +2543,7 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
     context->fast_bound_value = plan->bound_value;
   }
   success = lower_expression(context, loop->children[0], &body_value);
-  if (success && fast && plan->promote_loop_locals)
+  if (success && fast && plan->promote_loop_locals && plan->countdown_exit == NULL)
     success = (plan->scaled_index || store_slot(context, local_slot(context->function, plan->base_local), 11)) &&
               store_slot(context, local_slot(context->function, plan->counter_local), 9);
   context->fast_memory_active = false;
@@ -2545,6 +2553,7 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
   context->fast_has_invariant_alias = false;
   context->fast_bound_active = false;
   context->fast_loop_locals_active = false;
+  context->fast_loop_countdown_exit = NULL;
   release(context, body_value);
   target = pop_target(context);
   free(target.label);
@@ -5938,6 +5947,14 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     {
       const char *target = find_target_label(context, expression->name);
       if (target != NULL) {
+        /* This exit bypasses the fast copy's normal writeback. Only the
+         * taken edge needs the final locals in their frame slots. */
+        if (expression == context->fast_loop_countdown_exit)
+          return fresh_label(context, "countdown_continue", end, sizeof(end)) &&
+                 lower_condition_branch(context, expression->children[0], end, false) &&
+                 store_slot(context, local_slot(context->function, context->fast_loop_base_local), 11) &&
+                 store_slot(context, local_slot(context->function, context->fast_loop_counter_local), 9) &&
+                 emit(context, "  jmp %s", target) && emit_label(context, end);
         bool success = lower_condition_branch(context, expression->children[0], target, true);
         if (success)
           refine_float_condition(context, expression->children[0], false);

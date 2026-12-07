@@ -1,3 +1,5 @@
 source=loop-exit-countdown-fast-path.wat
 entry=main
 expectations=expected.asm
+sim_commands=v32sim.commands
+sim_expectations=expected.sim
