@@ -184,6 +184,9 @@ typedef struct ImportMemoryEffect {
 } ImportMemoryEffect;
 
 static const ImportMemoryEffect IMPORT_MEMORY_EFFECTS[] = {
+    {"env", "vircon_cpu_atan2", true},
+    {"env", "vircon_gpu_set_drawing_angle", true},
+    {"env", "vircon_gpu_set_multiply_color", true},
     {"env", "vircon_gpu_set_drawing_point", true},
     {"env", "vircon_gpu_draw_region", true},
     {"env", "vircon_gpu_draw_region_zoomed", true},

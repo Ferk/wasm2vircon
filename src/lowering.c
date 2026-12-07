@@ -1443,16 +1443,28 @@ static bool parse_counted_backedge(const LoopScan *scan, const WasmExpr *branch,
     *bound_value = 0;
     return true;
   }
-  if (condition->kind != WASM_EXPR_BINARY || condition->binary_op != WASM_BINARY_LT_S ||
-      condition->child_count != 2 || condition->children[0]->kind != WASM_EXPR_LOCAL_SET ||
-      !condition->children[0]->is_tee || condition->children[0]->child_count != 1)
+  if (condition->kind != WASM_EXPR_BINARY || condition->child_count != 2)
     return false;
-  *counter_local = condition->children[0]->index;
-  increment = condition->children[0]->children[0];
+  left = condition->children[0];
+  right = condition->children[1];
+  /* Zig can compare the incremented index against the limit in either
+   * operand order. The guard admits only 0 <= index < limit, so != and
+   * signed < have the same trip count without crossing an i32 wrap. */
+  if (condition->binary_op == WASM_BINARY_NE && left->kind != WASM_EXPR_LOCAL_SET) {
+    const WasmExpr *swap = left;
+    left = right;
+    right = swap;
+  } else if (condition->binary_op != WASM_BINARY_LT_S && condition->binary_op != WASM_BINARY_NE) {
+    return false;
+  }
+  if (left->kind != WASM_EXPR_LOCAL_SET || !left->is_tee || left->child_count != 1)
+    return false;
+  *counter_local = left->index;
+  increment = left->children[0];
   if (!syntactic_positive_local_stride(increment, *counter_local, &stride) || stride != 1)
     return false;
   *trip_kind = LOOP_TRIP_INCREMENT_TO_LIMIT;
-  return parse_loop_bound(scan->context, condition->children[1], bound_kind, bound_value);
+  return parse_loop_bound(scan->context, right, bound_kind, bound_value);
 }
 
 /* Returns whether a named label is defined inside this loop body. A branch
@@ -1512,8 +1524,11 @@ static void parse_trailing_counted_backedge(LoopScan *scan, const WasmExpr *body
                               &scan->bound_kind, &scan->bound_value)) {
     scan->has_backedge = true;
     scan->conditional_backedge = branch;
-    if (scan->trip_kind == LOOP_TRIP_INCREMENT_TO_LIMIT)
-      scan->scaled_index_update = branch->children[branch->child_count - 1]->children[0];
+    if (scan->trip_kind == LOOP_TRIP_INCREMENT_TO_LIMIT) {
+      const WasmExpr *condition = branch->children[branch->child_count - 1];
+      scan->scaled_index_update = condition->children[0]->kind == WASM_EXPR_LOCAL_SET
+                                      ? condition->children[0] : condition->children[1];
+    }
   }
 }
 
