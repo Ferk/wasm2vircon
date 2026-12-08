@@ -26,6 +26,26 @@ typedef enum StatsFormat {
   STATS_JSON
 } StatsFormat;
 
+typedef enum OptimizationPass {
+  PASS_LOOP_VERSIONING,
+  PASS_LOCAL_SIMPLIFICATION,
+  PASS_MEMORY_FORWARDING,
+  PASS_DEAD_FRAME_STORES,
+  PASS_SCALAR_ALLOCATION,
+  PASS_COUNT
+} OptimizationPass;
+
+static const struct {
+  const char *name;
+  int minimum_level;
+} optimization_passes[PASS_COUNT] = {
+  [PASS_LOOP_VERSIONING] = {"loop-versioning", 2},
+  [PASS_LOCAL_SIMPLIFICATION] = {"local-simplification", 1},
+  [PASS_MEMORY_FORWARDING] = {"memory-forwarding", 2},
+  [PASS_DEAD_FRAME_STORES] = {"dead-frame-stores", 2},
+  [PASS_SCALAR_ALLOCATION] = {"scalar-allocation", 2},
+};
+
 typedef struct CompileStats {
   size_t reachable_functions;
   size_t instructions_before, instructions_after;
@@ -129,6 +149,9 @@ static void print_usage(FILE *stream) {
           "                             does not imply VirconWasm compatibility.\n"
           "\n"
           "Optimization:\n"
+          "  -O0, -O1, -O2              Select backend passes (default: -O2).\n"
+          "  -fPASS, -fno-PASS          Override a backend pass for any preset.\n"
+          "      --list-passes          List backend passes and preset defaults.\n"
           "      --input-optimization PROFILE\n"
           "                             Binaryen passes: cleanup (default), locals,\n"
           "                             loops, cse, or none. Also accepts =PROFILE.\n"
@@ -192,6 +215,10 @@ int main(int argc, char **argv) {
   bool validate_only = false;
   bool report_profile = false;
   bool verbose = false;
+  bool list_passes = false, backend_options_given = false;
+  int optimization_level = 2;
+  int pass_overrides[PASS_COUNT] = {0};
+  bool passes[PASS_COUNT];
   StatsFormat stats_format = STATS_NONE;
   CompileStats stats = {0};
   Diagnostics diagnostics;
@@ -284,6 +311,30 @@ int main(int argc, char **argv) {
       lowering_options.optimization_remarks = true;
       continue;
     }
+    if (strcmp(argv[index], "--list-passes") == 0) {
+      list_passes = true;
+      continue;
+    }
+    if (strcmp(argv[index], "-O0") == 0 || strcmp(argv[index], "-O1") == 0 ||
+        strcmp(argv[index], "-O2") == 0) {
+      optimization_level = argv[index][2] - '0';
+      backend_options_given = true;
+      continue;
+    }
+    if (strncmp(argv[index], "-f", 2) == 0) {
+      bool disable = strncmp(argv[index], "-fno-", 5) == 0;
+      const char *name = argv[index] + (disable ? 5 : 2);
+      size_t pass = 0;
+      while (pass < PASS_COUNT && strcmp(name, optimization_passes[pass].name) != 0)
+        ++pass;
+      if (pass == PASS_COUNT) {
+        diagnostics_error(&diagnostics, "unknown optimization pass '%s'; see --list-passes", name);
+        goto done;
+      }
+      pass_overrides[pass] = disable ? -1 : 1;
+      backend_options_given = true;
+      continue;
+    }
     if (strcmp(argv[index], "-v") == 0 || strcmp(argv[index], "--verbose") == 0) {
       verbose = true;
       continue;
@@ -335,6 +386,18 @@ int main(int argc, char **argv) {
                                     "together");
     goto done;
   }
+  for (size_t pass = 0; pass < PASS_COUNT; ++pass)
+    passes[pass] = pass_overrides[pass] == 0
+        ? optimization_level >= optimization_passes[pass].minimum_level
+        : pass_overrides[pass] > 0;
+  if (list_passes) {
+    puts("Backend pass             Enabled from  Selected");
+    for (size_t pass = 0; pass < PASS_COUNT; ++pass)
+      printf("%-24s -O%d           %s\n", optimization_passes[pass].name,
+             optimization_passes[pass].minimum_level, passes[pass] ? "on" : "off");
+    status = 0;
+    goto done;
+  }
   if (input_path == NULL) {
     diagnostics_error(&diagnostics, "an input Wasm module is required");
     goto done;
@@ -345,6 +408,10 @@ int main(int argc, char **argv) {
   }
   if ((validate_only || report_profile) && stats_format != STATS_NONE) {
     diagnostics_error(&diagnostics, "--stats requires translation mode");
+    goto done;
+  }
+  if ((validate_only || report_profile) && backend_options_given) {
+    diagnostics_error(&diagnostics, "backend optimization options require translation mode");
     goto done;
   }
   if (!validate_only && !report_profile && output_path == NULL) {
@@ -396,22 +463,31 @@ int main(int argc, char **argv) {
   }
   if (lowering_options.optimization_remarks)
     diagnostics_note(&diagnostics, "optimization: input profile=%s", input_optimization_name);
+  lowering_options.disable_loop_versioning = !passes[PASS_LOOP_VERSIONING];
+  if (verbose) {
+    diagnostics_note(&diagnostics, "backend passes: -O%d with the following settings", optimization_level);
+    for (size_t pass = 0; pass < PASS_COUNT; ++pass)
+      diagnostics_note(&diagnostics, "  %s: %s", optimization_passes[pass].name, passes[pass] ? "on" : "off");
+  }
   if (!lower_module_to_vircon_ir(&validated, &program, &lowering_options, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE) {
     stats.times_ms[2] = cpu_time_ms();
     stats.instructions_before = instruction_count(&program);
   }
-  if (verbose)
-    diagnostics_note(&diagnostics, "backend passes: local simplification, memory forwarding, dead frame store "
-                     "elimination, scalar allocation, local simplification");
-  vircon_ir_optimize_local(&program);
-  stats.forwarded_loads = vircon_ir_forward_memory(&program);
-  size_t before_dead_stores = program.count;
-  vircon_ir_eliminate_dead_frame_stores(&program);
-  stats.removed_frame_stores = before_dead_stores - program.count;
-  stats.allocated_operands = vircon_ir_allocate_scalars(&program);
-  vircon_ir_optimize_local(&program);
+  if (passes[PASS_LOCAL_SIMPLIFICATION])
+    vircon_ir_optimize_local(&program);
+  if (passes[PASS_MEMORY_FORWARDING])
+    stats.forwarded_loads = vircon_ir_forward_memory(&program);
+  if (passes[PASS_DEAD_FRAME_STORES]) {
+    size_t before = program.count;
+    vircon_ir_eliminate_dead_frame_stores(&program);
+    stats.removed_frame_stores = before - program.count;
+  }
+  if (passes[PASS_SCALAR_ALLOCATION])
+    stats.allocated_operands = vircon_ir_allocate_scalars(&program);
+  if (passes[PASS_LOCAL_SIMPLIFICATION])
+    vircon_ir_optimize_local(&program);
   if (stats_format != STATS_NONE) {
     stats.times_ms[3] = cpu_time_ms();
     stats.instructions_after = instruction_count(&program);

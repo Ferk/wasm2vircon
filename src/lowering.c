@@ -161,7 +161,7 @@ typedef struct Context {
   const WasmFunction *function;
   VirconIrProgram *program;
   Diagnostics *diagnostics;
-  bool optimization_remarks;
+  bool optimization_remarks, disable_loop_versioning;
   size_t direct_conditions, safe_conversions;
   Target *targets;
   size_t target_count, target_capacity;
@@ -5965,7 +5965,9 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     }
   case WASM_EXPR_LOOP:
     {
-    LoopFastPath fast_path = analyze_loop_fast_path(context, expression);
+    LoopFastPath fast_path = context->disable_loop_versioning
+        ? (LoopFastPath){.rejection_reason = "loop versioning disabled"}
+        : analyze_loop_fast_path(context, expression);
     if (context->optimization_remarks) {
       const char *name = context->function->diagnostic_name != NULL
           ? context->function->diagnostic_name : context->function->name;
@@ -6135,6 +6137,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   context.program = program;
   context.diagnostics = diagnostics;
   context.optimization_remarks = options != NULL && options->optimization_remarks;
+  context.disable_loop_versioning = options != NULL && options->disable_loop_versioning;
   context.memory_bytes = memory_bytes;
   context.memory_can_grow = memory_can_grow;
   context.preferred_result_register = -1;

@@ -5,9 +5,9 @@
 #include "diagnostics.h"
 #include "validator.h"
 #include "vircon_ir.h"
-/* Optional developer diagnostics; generated assembly is independent of this flag. */
 typedef struct LoweringOptions {
   bool optimization_remarks;
+  bool disable_loop_versioning;
 } LoweringOptions;
 /* Lowers one validated module without exposing Binaryen to the backend. */
 bool lower_module_to_vircon_ir(const ValidatedModule *module, VirconIrProgram *program,

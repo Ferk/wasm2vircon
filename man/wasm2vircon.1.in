@@ -74,6 +74,25 @@ profile, and does not run the translation pipeline.
 It cannot be combined with --validate-only.
 .SS Optimization
 .TP
+.B \-O0, \-O1, \-O2
+Select a backend preset. O0 disables the optional passes listed by
+\-\-list-passes. O1 enables local simplification. O2 is the default and also
+enables guarded loop versioning, CFG memory forwarding, dead frame store
+elimination and scalar allocation. The last preset wins.
+These levels leave input normalization, legalization, validation and
+ordinary instruction selection under their existing rules.
+.TP
+.BI \-f PASS
+Enable a named backend pass.
+.TP
+.BI \-fno- PASS
+Disable a named backend pass. An explicit pass setting overrides the preset
+regardless of argument order. The last setting for each pass wins.
+.TP
+.B \-\-list-passes
+List pass names, the minimum preset that enables each one and the effective
+settings for the supplied preset and overrides. No input module is required.
+.TP
 .BI "--input-optimization " PROFILE
 Select an explicit Binaryen input-pass profile:
 .RS
@@ -120,7 +139,7 @@ on standard error as applicable to the selected mode.
 .B \-\-stats
 Print statistics on standard error after successful translation.
 The summary counts reachable defined functions, target instructions before
-and after backend passes, loads rewritten by CFG memory forwarding, dead
+and after IR optimization, loads rewritten by CFG memory forwarding, dead
 frame stores removed, frame operands rewritten by scalar allocation and
 assembly text bytes. Stage timings use host CPU milliseconds.
 .TP

@@ -186,6 +186,21 @@ Statistics are reported after successful translation. Instruction counts are
 static and exclude labels and data. Assembly size is measured in text file
 bytes. Stage timings measure host CPU time in milliseconds.
 
+Use `-O0` to skip the optional backend passes, `-O1` for local
+simplification, or `-O2` for the default pipeline. These levels control the
+passes listed by `--list-passes`. Input normalization and instruction
+selection have their own rules, and validation and trap semantics apply at
+every level. Use `--input-optimization` to select the Binaryen profile.
+
+```sh
+wasm2vircon --list-passes -O1
+wasm2vircon game.wasm -O2 -fno-loop-versioning --stats
+```
+
+An explicit `-fPASS` or `-fno-PASS` takes precedence over the preset
+regardless of order. When a switch is repeated for the same pass, the last
+setting wins. The last `-O` flag selects the preset.
+
 Long options taking values also accept `--option=value`; `--` ends option
 parsing for filenames beginning with a hyphen. `-h` and `-V` are aliases for
 `--help` and `--version`. Inspection modes write to stdout and do not produce
