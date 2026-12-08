@@ -52,7 +52,7 @@ if(NOT WASM2VIRCON_EXECUTABLE)
 endif()
 
 find_program(TINYGO_EXECUTABLE NAMES tinygo REQUIRED)
-find_program(ASSEMBLE_EXECUTABLE NAMES assemble REQUIRED)
+find_program(ASSEMBLE_EXECUTABLE NAMES assemble v32as REQUIRED)
 find_program(PACKROM_EXECUTABLE NAMES packrom REQUIRED)
 if(project_textures)
   find_program(PNG2VIRCON_EXECUTABLE NAMES png2vircon REQUIRED)

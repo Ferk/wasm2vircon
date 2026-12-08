@@ -115,6 +115,11 @@ python3 examples/test/canonicalization.py \
   --simulator /absolute/path/to/v32sim --bios /absolute/path/to/Bios.v32
 ```
 
+Both collectors prefer the official assembler and fall back to v32as. To
+choose an assembler explicitly, use `-DASSEMBLE_EXECUTABLE=/path/to/v32as`
+with `benchmark.cmake` or `--assembler /path/to/v32as` with
+`canonicalization.py`.
+
 Omit both simulator arguments for static metrics only. `--jobs 4` runs four
 independent fixed-clock collectors concurrently (the default is one). `--examples` and
 `--profiles` select subsets. The script writes `comparison.csv`, `cases.csv`,

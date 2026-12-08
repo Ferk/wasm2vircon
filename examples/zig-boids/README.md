@@ -16,7 +16,8 @@ compares the language tours with v32sim.
 
 - Zig 0.17.0 (tested), including its bundled `wasm32-freestanding` target support;
 - a prebuilt `wasm2vircon` executable on `PATH`; and
-- the official Vircon32 `assemble` and `packrom` tools on `PATH`.
+- `assemble` and `packrom` on `PATH`. To use v32as, pass
+  `-Dassembler=v32as` to `zig build`.
 
 This example uses `zig build` directly, so it does not require CMake. It has
 no external resources and does not need `png2vircon` or `wav2vircon`. It also

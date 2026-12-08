@@ -73,7 +73,7 @@ if(NOT WASM2VIRCON_EXECUTABLE OR NOT EXISTS "${WASM2VIRCON_EXECUTABLE}")
   endif()
 endif()
 
-find_program(ASSEMBLE_EXECUTABLE NAMES assemble REQUIRED)
+find_program(ASSEMBLE_EXECUTABLE NAMES assemble v32as REQUIRED)
 find_program(PACKROM_EXECUTABLE NAMES packrom)
 find_program(GIT_EXECUTABLE NAMES git)
 find_package(Python3 QUIET COMPONENTS Interpreter)

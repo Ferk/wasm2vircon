@@ -17,6 +17,7 @@ PROFILES = ("cleanup", "locals", "loops", "cse")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--translator", required=True, type=Path)
+    parser.add_argument("--assembler", type=Path, help="override assembler discovery")
     parser.add_argument("--input-dir", required=True, type=Path,
                         help="collector inputs/ directory containing <example>.wasm")
     parser.add_argument("--output-dir", required=True, type=Path)
@@ -36,6 +37,9 @@ def main():
     translator, inputs, output = args.translator.resolve(), args.input_dir.resolve(), args.output_dir.resolve()
     if not translator.is_file():
         parser.error(f"translator does not exist: {translator}")
+    assembler = args.assembler.resolve() if args.assembler else None
+    if assembler is not None and not assembler.is_file():
+        parser.error(f"assembler does not exist: {assembler}")
     for example in args.examples:
         if not (inputs / f"{example}.wasm").is_file():
             parser.error(f"missing input: {inputs / (example + '.wasm')}")
@@ -53,6 +57,8 @@ def main():
         if args.simulator:
             command += [f"-DV32SIM_EXECUTABLE={args.simulator.resolve()}",
                         f"-DV32SIM_BIOS={args.bios.resolve()}"]
+        if assembler is not None:
+            command.append(f"-DASSEMBLE_EXECUTABLE={assembler}")
         command += ["-P", str(collector)]
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=240)

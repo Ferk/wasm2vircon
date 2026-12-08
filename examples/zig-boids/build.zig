@@ -38,7 +38,8 @@ pub fn build(b: *std.Build) void {
 
     const translate = b.addSystemCommand(&.{ "wasm2vircon", wasm_path, "--entry", entry_name, "-o", asm_path });
     translate.step.dependOn(&compile.step);
-    const assemble = b.addSystemCommand(&.{ "assemble", "-o", vbin_path, asm_path });
+    const assembler = b.option([]const u8, "assembler", "Vircon32 assembler executable") orelse "assemble";
+    const assemble = b.addSystemCommand(&.{ assembler, "-o", vbin_path, asm_path });
     assemble.step.dependOn(&translate.step);
     const pack = b.addSystemCommand(&.{ "packrom", "-o", rom_path, xml_path });
     pack.step.dependOn(&assemble.step);

@@ -244,7 +244,7 @@ if(BUILD_TESTING)
   wasm2vircon_enable_warnings(wasm2vircon-dwarf-fixture)
 
   find_program(WASM_AS_EXECUTABLE wasm-as REQUIRED)
-  find_program(VIRCON_ASSEMBLE_EXECUTABLE assemble REQUIRED)
+  find_program(VIRCON_ASSEMBLE_EXECUTABLE NAMES assemble v32as REQUIRED)
 
   add_test(NAME wasm2vircon-cli-options
     COMMAND ${CMAKE_COMMAND}

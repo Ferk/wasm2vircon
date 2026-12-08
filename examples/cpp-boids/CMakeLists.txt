@@ -111,7 +111,7 @@ if(NOT VIRCON_CXX_COMPILER)
   find_program(VIRCON_CXX_COMPILER NAMES clang++ REQUIRED)
 endif()
 find_program(WASM_LD_EXECUTABLE NAMES wasm-ld REQUIRED)
-find_program(ASSEMBLE_EXECUTABLE NAMES assemble REQUIRED)
+find_program(ASSEMBLE_EXECUTABLE NAMES assemble v32as REQUIRED)
 find_program(PACKROM_EXECUTABLE NAMES packrom REQUIRED)
 
 if(project_textures)
