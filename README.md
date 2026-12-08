@@ -201,6 +201,19 @@ An explicit `-fPASS` or `-fno-PASS` takes precedence over the preset
 regardless of order. When a switch is repeated for the same pass, the last
 setting wins. The last `-O` flag selects the preset.
 
+To inspect an intermediate stage, choose a new dump filename and a stage
+from `--list-passes`.
+
+```sh
+wasm2vircon game.wasm --check-ir --dump-ir=game.lowered.ir --dump-after=lowering
+```
+
+`--dump-ir=FILE` defaults to the final IR. The snapshot uses assembly
+notation with annotations for linear-memory operands and bulk frame zeroing.
+Existing files are protected. A skipped pass gives a snapshot of the IR at
+the point where that pass would have run. `--check-ir` reports structural
+errors with the stage and node index.
+
 Long options taking values also accept `--option=value`; `--` ends option
 parsing for filenames beginning with a hyphen. `-h` and `-V` are aliases for
 `--help` and `--version`. Inspection modes write to stdout and do not produce

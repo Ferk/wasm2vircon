@@ -117,6 +117,24 @@ static bool emit_node(FILE *file, const VirconIrNode *node) {
   return fputc('\n', file) != EOF;
 }
 
+bool write_vircon_ir_dump(FILE *stream, const VirconIrProgram *program, const char *stage) {
+  if (fprintf(stream, "; V32 IR after %s\n", stage) < 0)
+    return false;
+  for (size_t i = 0; i < program->count; ++i) {
+    const VirconIrNode *node = &program->nodes[i];
+    if (node->frame_zero_words != 0 &&
+        fprintf(stream, "  ; frame-zero-words: %" PRIu32 "\n", node->frame_zero_words) < 0)
+      return false;
+    for (size_t j = 0; j < node->operand_count; ++j)
+      if (node->operands[j].is_linear_memory &&
+          fprintf(stream, "  ; operand %zu: linear memory\n", j + 1) < 0)
+        return false;
+    if (!emit_node(stream, node))
+      return false;
+  }
+  return true;
+}
+
 /* Serializes the structured V32 IR program to one assembler input file. */
 bool emit_vircon_assembly(const VirconIrProgram *program, const char *path, Diagnostics *diagnostics) {
   FILE *file;

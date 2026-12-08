@@ -46,6 +46,82 @@ static const struct {
   [PASS_SCALAR_ALLOCATION] = {"scalar-allocation", 2},
 };
 
+typedef enum IrStage {
+  IR_LOWERING,
+  IR_LOCAL_SIMPLIFICATION,
+  IR_MEMORY_FORWARDING,
+  IR_DEAD_FRAME_STORES,
+  IR_SCALAR_ALLOCATION,
+  IR_FINAL_CLEANUP,
+  IR_FINAL,
+  IR_STAGE_COUNT
+} IrStage;
+
+static const char *ir_stage_name(IrStage stage) {
+  switch (stage) {
+  case IR_LOWERING: return "lowering";
+  case IR_LOCAL_SIMPLIFICATION: return optimization_passes[PASS_LOCAL_SIMPLIFICATION].name;
+  case IR_MEMORY_FORWARDING: return optimization_passes[PASS_MEMORY_FORWARDING].name;
+  case IR_DEAD_FRAME_STORES: return optimization_passes[PASS_DEAD_FRAME_STORES].name;
+  case IR_SCALAR_ALLOCATION: return optimization_passes[PASS_SCALAR_ALLOCATION].name;
+  case IR_FINAL_CLEANUP: return "final-cleanup";
+  case IR_FINAL: return "final";
+  default: return "";
+  }
+}
+
+typedef struct IrInspection {
+  bool check;
+  const char *path;
+  IrStage stage;
+  VirconIrProgram snapshot;
+} IrInspection;
+
+static bool inspect_ir(IrInspection *inspection, const VirconIrProgram *program, IrStage stage,
+                       Diagnostics *diagnostics) {
+  const char *name = ir_stage_name(stage);
+  if (inspection->check && !vircon_ir_check(program, name, diagnostics))
+    return false;
+  if (inspection->path == NULL || stage != inspection->stage)
+    return true;
+  /* Retain the selected checkpoint until assembly has been written. */
+  for (size_t i = 0; i < program->count; ++i) {
+    const VirconIrNode *node = &program->nodes[i];
+    VirconIrProgram *snapshot = &inspection->snapshot;
+    if (node->kind == VIRCON_IR_NODE_LABEL) {
+      if (!vircon_ir_append_label(snapshot, node->name, diagnostics))
+        return false;
+    } else if (node->kind == VIRCON_IR_NODE_POINTER) {
+      if (!vircon_ir_append_pointer(snapshot, node->name, diagnostics))
+        return false;
+    } else {
+      if (!vircon_ir_append_instruction(snapshot, node->opcode, node->operands, node->operand_count,
+                                         node->comment, diagnostics))
+        return false;
+      snapshot->nodes[i].frame_zero_words = node->frame_zero_words;
+    }
+  }
+  return true;
+}
+
+/* Publish after assembly so even aliased paths cannot replace the output. */
+static bool publish_ir_dump(const IrInspection *inspection, const VirconIrProgram *program,
+                            Diagnostics *diagnostics) {
+  FILE *destination = fopen(inspection->path, "wbx");
+  if (destination == NULL) {
+    diagnostics_error(diagnostics, "cannot create new IR dump '%s'", inspection->path);
+    return false;
+  }
+  const VirconIrProgram *snapshot = inspection->stage == IR_FINAL ? program : &inspection->snapshot;
+  bool success = write_vircon_ir_dump(destination, snapshot, ir_stage_name(inspection->stage));
+  if (fclose(destination) != 0 || !success) {
+    remove(inspection->path);
+    diagnostics_error(diagnostics, "could not finish IR dump '%s'", inspection->path);
+    return false;
+  }
+  return true;
+}
+
 typedef struct CompileStats {
   size_t reachable_functions;
   size_t instructions_before, instructions_after;
@@ -147,6 +223,9 @@ static void print_usage(FILE *stream) {
           "      --validate-only        Validate without writing assembly.\n"
           "      --report-profile       Print module inventory, DWARF summary and Wasm;\n"
           "                             does not imply VirconWasm compatibility.\n"
+          "      --dump-ir=FILE         Write an IR snapshot to a new file.\n"
+          "      --dump-after=PASS      Select a snapshot stage (default: final).\n"
+          "      --check-ir             Check IR after lowering and backend passes.\n"
           "\n"
           "Optimization:\n"
           "  -O0, -O1, -O2              Select backend passes (default: -O2).\n"
@@ -216,6 +295,8 @@ int main(int argc, char **argv) {
   bool report_profile = false;
   bool verbose = false;
   bool list_passes = false, backend_options_given = false;
+  bool dump_stage_given = false;
+  IrInspection inspection = {.stage = IR_FINAL};
   int optimization_level = 2;
   int pass_overrides[PASS_COUNT] = {0};
   bool passes[PASS_COUNT];
@@ -315,6 +396,32 @@ int main(int argc, char **argv) {
       list_passes = true;
       continue;
     }
+    if (strcmp(argv[index], "--check-ir") == 0) {
+      inspection.check = true;
+      continue;
+    }
+    if (strcmp(argv[index], "--dump-ir") == 0 || strncmp(argv[index], "--dump-ir=", 10) == 0) {
+      const char *argument = argv[index];
+      inspection.path = argument[9] == '=' ? argument + 10 : (++index < argc ? argv[index] : "");
+      if (*inspection.path == '\0') {
+        diagnostics_error(&diagnostics, "--dump-ir requires a file path");
+        goto done;
+      }
+      continue;
+    }
+    if (strcmp(argv[index], "--dump-after") == 0 || strncmp(argv[index], "--dump-after=", 13) == 0) {
+      const char *argument = argv[index];
+      const char *name = argument[12] == '=' ? argument + 13 : (++index < argc ? argv[index] : "");
+      inspection.stage = IR_LOWERING;
+      while (inspection.stage < IR_STAGE_COUNT && strcmp(name, ir_stage_name(inspection.stage)) != 0)
+        ++inspection.stage;
+      if (inspection.stage == IR_STAGE_COUNT) {
+        diagnostics_error(&diagnostics, "unknown IR dump stage '%s'; see --list-passes", name);
+        goto done;
+      }
+      dump_stage_given = true;
+      continue;
+    }
     if (strcmp(argv[index], "-O0") == 0 || strcmp(argv[index], "-O1") == 0 ||
         strcmp(argv[index], "-O2") == 0) {
       optimization_level = argv[index][2] - '0';
@@ -395,6 +502,9 @@ int main(int argc, char **argv) {
     for (size_t pass = 0; pass < PASS_COUNT; ++pass)
       printf("%-24s -O%d           %s\n", optimization_passes[pass].name,
              optimization_passes[pass].minimum_level, passes[pass] ? "on" : "off");
+    puts("\nIR dump stages:");
+    for (IrStage stage = IR_LOWERING; stage < IR_STAGE_COUNT; ++stage)
+      printf("  %s\n", ir_stage_name(stage));
     status = 0;
     goto done;
   }
@@ -414,6 +524,14 @@ int main(int argc, char **argv) {
     diagnostics_error(&diagnostics, "backend optimization options require translation mode");
     goto done;
   }
+  if (dump_stage_given && inspection.path == NULL) {
+    diagnostics_error(&diagnostics, "--dump-after requires --dump-ir=FILE");
+    goto done;
+  }
+  if ((validate_only || report_profile) && (inspection.path != NULL || inspection.check)) {
+    diagnostics_error(&diagnostics, "IR inspection requires translation mode");
+    goto done;
+  }
   if (!validate_only && !report_profile && output_path == NULL) {
     owned_output_path = default_output_path(input_path);
     if (owned_output_path == NULL) {
@@ -426,6 +544,11 @@ int main(int argc, char **argv) {
       diagnostics_error(&diagnostics, "default output would overwrite the input; choose a different --output path");
       goto done;
     }
+  }
+  if (inspection.path != NULL &&
+      (strcmp(inspection.path, input_path) == 0 || strcmp(inspection.path, output_path) == 0)) {
+    diagnostics_error(&diagnostics, "the IR dump path must differ from the input and assembly output paths");
+    goto done;
   }
   status = 1;
   if (report_profile) {
@@ -471,23 +594,35 @@ int main(int argc, char **argv) {
   }
   if (!lower_module_to_vircon_ir(&validated, &program, &lowering_options, &diagnostics))
     goto done;
+  if (!inspect_ir(&inspection, &program, IR_LOWERING, &diagnostics))
+    goto done;
   if (stats_format != STATS_NONE) {
     stats.times_ms[2] = cpu_time_ms();
     stats.instructions_before = instruction_count(&program);
   }
   if (passes[PASS_LOCAL_SIMPLIFICATION])
     vircon_ir_optimize_local(&program);
+  if (!inspect_ir(&inspection, &program, IR_LOCAL_SIMPLIFICATION, &diagnostics))
+    goto done;
   if (passes[PASS_MEMORY_FORWARDING])
     stats.forwarded_loads = vircon_ir_forward_memory(&program);
+  if (!inspect_ir(&inspection, &program, IR_MEMORY_FORWARDING, &diagnostics))
+    goto done;
   if (passes[PASS_DEAD_FRAME_STORES]) {
     size_t before = program.count;
     vircon_ir_eliminate_dead_frame_stores(&program);
     stats.removed_frame_stores = before - program.count;
   }
+  if (!inspect_ir(&inspection, &program, IR_DEAD_FRAME_STORES, &diagnostics))
+    goto done;
   if (passes[PASS_SCALAR_ALLOCATION])
     stats.allocated_operands = vircon_ir_allocate_scalars(&program);
+  if (!inspect_ir(&inspection, &program, IR_SCALAR_ALLOCATION, &diagnostics))
+    goto done;
   if (passes[PASS_LOCAL_SIMPLIFICATION])
     vircon_ir_optimize_local(&program);
+  if (!inspect_ir(&inspection, &program, IR_FINAL_CLEANUP, &diagnostics))
+    goto done;
   if (stats_format != STATS_NONE) {
     stats.times_ms[3] = cpu_time_ms();
     stats.instructions_after = instruction_count(&program);
@@ -496,13 +631,16 @@ int main(int argc, char **argv) {
     diagnostics_note(&diagnostics, "writing assembly to '%s'", output_path);
   if (!emit_vircon_assembly(&program, output_path, &diagnostics))
     goto done;
-  if (stats_format != STATS_NONE) {
+  if (stats_format != STATS_NONE)
     stats.times_ms[4] = cpu_time_ms();
+  if (inspection.path != NULL && !publish_ir_dump(&inspection, &program, &diagnostics))
+    goto done;
+  if (stats_format != STATS_NONE)
     print_stats(stats_format, &stats, output_path);
-  }
   status = 0;
 
 done:
+  vircon_ir_dispose(&inspection.snapshot);
   if (status == 2)
     fputs("Try 'wasm2vircon --help' for usage.\n", stderr);
   free(owned_output_path);

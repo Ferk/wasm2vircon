@@ -61,6 +61,23 @@ End option parsing. The remaining argument is a filename, even if it starts
 with a hyphen. Exactly one input module is supported.
 .SS Inspection
 .TP
+.BI "\-\-dump-ir=" FILE
+Write one assembly-shaped V32 IR snapshot with compiler metadata to a new
+file. The dump is created after assembly is written. Existing files are
+protected. Without a stage selection, the dump contains final IR.
+.TP
+.BI "\-\-dump-after=" STAGE
+Select the checkpoint written by \-\-dump-ir.
+Use \-\-list-passes to see the checkpoints. The lowering checkpoint includes
+loop versioning when enabled. Local simplification's second run is named
+final-cleanup. A disabled pass leaves the snapshot at that checkpoint
+unchanged from the previous stage.
+.TP
+.B \-\-check-ir
+Check operand structure, metadata and label references after lowering and
+at each optimization checkpoint. A failure identifies the stage and node.
+IR options require translation mode.
+.TP
 .B --validate-only
 Decode the input, normalize and legalize supported linker artifacts, and
 validate the selected entry and reachable functions without writing assembly.

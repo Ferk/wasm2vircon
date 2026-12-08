@@ -426,6 +426,16 @@ int main(void) {
     return fail(&program, diagnostic_stream, 25);
 
   vircon_ir_dispose(&program);
+  vircon_ir_init(&program);
+  if (!append_instruction(&program, &diagnostics, "  jmp __target") ||
+      vircon_ir_check(&program, "test", &diagnostics) ||
+      !vircon_ir_append_label(&program, "__target", &diagnostics) ||
+      !append_instruction(&program, &diagnostics, "  ret") ||
+      !vircon_ir_check(&program, "test", &diagnostics) ||
+      !vircon_ir_append_label(&program, "__target", &diagnostics) ||
+      vircon_ir_check(&program, "test", &diagnostics))
+    return fail(&program, diagnostic_stream, 26);
+  vircon_ir_dispose(&program);
   fclose(diagnostic_stream);
   return 0;
 }

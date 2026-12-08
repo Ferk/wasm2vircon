@@ -845,6 +845,98 @@ static bool find_ir_label(const IrLabelEntry *labels, size_t label_count, const 
   return false;
 }
 
+static size_t instruction_arity(VirconIrOpcode opcode) {
+  switch (opcode) {
+  case VIRCON_IR_OPCODE_RET: case VIRCON_IR_OPCODE_HLT: case VIRCON_IR_OPCODE_WAIT:
+  case VIRCON_IR_OPCODE_SETS:
+    return 0;
+  case VIRCON_IR_OPCODE_PUSH: case VIRCON_IR_OPCODE_POP: case VIRCON_IR_OPCODE_CALL:
+  case VIRCON_IR_OPCODE_JMP: case VIRCON_IR_OPCODE_CIF: case VIRCON_IR_OPCODE_CFI:
+  case VIRCON_IR_OPCODE_FSGN: case VIRCON_IR_OPCODE_FABS: case VIRCON_IR_OPCODE_FLR:
+  case VIRCON_IR_OPCODE_CEIL: case VIRCON_IR_OPCODE_ROUND: case VIRCON_IR_OPCODE_SIN:
+  case VIRCON_IR_OPCODE_ACOS: case VIRCON_IR_OPCODE_LOG: case VIRCON_IR_OPCODE_IABS:
+    return 1;
+  default:
+    return 2;
+  }
+}
+
+bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnostics *diagnostics) {
+  size_t label_count = 0, index = 0;
+  const char *problem;
+  IrLabelEntry *labels = calloc(program->count ? program->count : 1, sizeof(*labels));
+  if (labels == NULL) {
+    diagnostics_error(diagnostics, "out of memory checking IR after %s", stage);
+    return false;
+  }
+  for (; index < program->count; ++index) {
+    const VirconIrNode *node = &program->nodes[index];
+    if (node->kind == VIRCON_IR_NODE_LABEL) {
+      if (node->name == NULL || *node->name == '\0') {
+        problem = "empty label";
+        goto invalid;
+      }
+      labels[label_count++] = (IrLabelEntry){.name = node->name, .index = index};
+    }
+  }
+  qsort(labels, label_count, sizeof(*labels), compare_ir_labels);
+  for (size_t i = 1; i < label_count; ++i) {
+    if (strcmp(labels[i - 1].name, labels[i].name) == 0) {
+      index = labels[i].index;
+      problem = "duplicate label";
+      goto invalid;
+    }
+  }
+  for (index = 0; index < program->count; ++index) {
+    const VirconIrNode *node = &program->nodes[index];
+    size_t target;
+    if (node->kind == VIRCON_IR_NODE_LABEL)
+      continue;
+    if (node->kind == VIRCON_IR_NODE_POINTER) {
+      if (find_ir_label(labels, label_count, node->name, &target))
+        continue;
+      problem = "unresolved pointer target";
+      goto invalid;
+    }
+    if (node->kind != VIRCON_IR_NODE_INSTRUCTION ||
+        (unsigned)node->opcode >= VIRCON_IR_OPCODE_COUNT ||
+        node->operand_count != instruction_arity(node->opcode)) {
+      problem = "invalid instruction or operand count";
+      goto invalid;
+    }
+    if (node->frame_zero_words != 0 && node->opcode != VIRCON_IR_OPCODE_SETS) {
+      problem = "frame zeroing metadata on an instruction other than SETS";
+      goto invalid;
+    }
+    for (size_t i = 0; i < node->operand_count; ++i) {
+      const VirconIrOperand *operand = &node->operands[i];
+      bool memory_register = operand->kind == VIRCON_IR_OPERAND_MEMORY_REGISTER;
+      if ((unsigned)operand->kind > VIRCON_IR_OPERAND_MEMORY_ABSOLUTE ||
+          ((memory_register || operand->kind == VIRCON_IR_OPERAND_REGISTER) &&
+           (unsigned)operand->reg > VIRCON_IR_REGISTER_BP) ||
+          (operand->is_linear_memory && !memory_register &&
+           operand->kind != VIRCON_IR_OPERAND_MEMORY_ABSOLUTE)) {
+        problem = "invalid operand or memory metadata";
+        goto invalid;
+      }
+      if (operand->kind == VIRCON_IR_OPERAND_SYMBOL &&
+          (operand->symbol == NULL || *operand->symbol == '\0' ||
+           (node->opcode != VIRCON_IR_OPCODE_IN && node->opcode != VIRCON_IR_OPCODE_OUT &&
+            !find_ir_label(labels, label_count, operand->symbol, &target)))) {
+        problem = "unresolved instruction symbol";
+        goto invalid;
+      }
+    }
+  }
+  free(labels);
+  return true;
+
+invalid:
+  diagnostics_error(diagnostics, "invalid IR after %s at node %zu: %s", stage, index, problem);
+  free(labels);
+  return false;
+}
+
 /* Records BP-relative reads and writes for one instruction. Unknown memory
  * operations are conservatively treated as reads, so they cannot make a dead
  * store disappear. */
