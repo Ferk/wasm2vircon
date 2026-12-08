@@ -892,7 +892,7 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
     const VirconIrNode *node = &program->nodes[index];
     size_t target;
     if ((node->debug_function_entry &&
-         (debug_function_open || node->kind != VIRCON_IR_NODE_LABEL || strncmp(node->name, "__", 2) != 0)) ||
+         (debug_function_open || node->kind != VIRCON_IR_NODE_LABEL || strncmp(node->name, "__function_", 11) != 0)) ||
         (node->debug_function_end &&
          (!debug_function_open || node->kind != VIRCON_IR_NODE_INSTRUCTION || node->opcode != VIRCON_IR_OPCODE_RET)) ||
         (node->debug_file != NULL &&

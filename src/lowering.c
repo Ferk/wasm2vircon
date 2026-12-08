@@ -162,7 +162,7 @@ typedef struct Context {
   const WasmFunction *function;
   VirconIrProgram *program;
   Diagnostics *diagnostics;
-  bool optimization_remarks, disable_loop_versioning;
+  bool optimization_remarks, disable_loop_versioning, emit_debug;
   size_t direct_conditions, safe_conversions;
   Target *targets;
   size_t target_count, target_capacity;
@@ -1208,8 +1208,11 @@ static size_t function_index(const WasmModule *module, const WasmFunction *funct
   return (size_t)(function - module->functions);
 }
 /* Produces the generated assembly label for one defined Wasm function. */
-static void function_label(const WasmModule *module, const WasmFunction *function, char *out, size_t size) {
-  snprintf(out, size, "__wasm_function_%zu", function_index(module, function));
+static void function_label(const Context *context, const WasmFunction *function, char *out, size_t size) {
+  if (context->emit_debug && function->debug_name != NULL)
+    snprintf(out, size, "__function_%s", function->debug_name);
+  else
+    snprintf(out, size, "%swasm_function_%zu", context->emit_debug ? "__function_" : "__", function->index);
 }
 
 static bool lower_expression(Context *context, const WasmExpr *expression, Value *value);
@@ -2113,7 +2116,7 @@ static bool lower_call_indirect(Context *context, const WasmExpr *expression, Va
     callee = wasm_module_find_function(context->validated->module, table->slots[index]);
     if (callee == NULL || !indirect_target_matches(callee, expression))
       continue;
-    function_label(context->validated->module, callee, callee_label, sizeof(callee_label));
+    function_label(context, callee, callee_label, sizeof(callee_label));
     if (!fresh_label(context, "call_indirect_next", next_case, sizeof(next_case)) ||
         !emit(context, "  mov R1, R3") || !emit(context, "  ieq R1, %zu", index) ||
         !emit(context, "  jf R1, %s", next_case) || !emit(context, "  call %s", callee_label) ||
@@ -5011,7 +5014,7 @@ static bool lower_call(Context *context, const WasmExpr *expression, Value *valu
   }
   for (index = expression->child_count; index != 0; --index)
     release(context, arguments[index - 1]);
-  function_label(context->validated->module, callee, label, sizeof(label));
+  function_label(context, callee, label, sizeof(label));
   if (!emit(context, "  call %s", label)) {
     if (heap_arguments)
       free(arguments);
@@ -6151,6 +6154,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   context.diagnostics = diagnostics;
   context.optimization_remarks = options != NULL && options->optimization_remarks;
   context.disable_loop_versioning = options != NULL && options->disable_loop_versioning;
+  context.emit_debug = options != NULL && options->emit_debug;
   context.memory_bytes = memory_bytes;
   context.memory_can_grow = memory_can_grow;
   context.preferred_result_register = -1;
@@ -6181,12 +6185,12 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
                       function_index(validated->module, function));
     goto done;
   }
-  function_label(validated->module, function, label, sizeof(label));
+  function_label(&context, function, label, sizeof(label));
   snprintf(context.return_label, sizeof(context.return_label), "__wasm_return_%zu",
            function_index(validated->module, function));
   if (!emit_label(&context, label))
     goto done;
-  if (options != NULL && options->emit_debug) {
+  if (context.emit_debug) {
     VirconIrNode *entry = &program->nodes[program->count - 1];
     entry->debug_function_entry = true;
     if (debug_location_encodable(function->source_file, function->source_line)) {
@@ -6216,7 +6220,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   if (!emit_label(&context, context.return_label) || !emit(&context, "  mov SP, BP") || !emit(&context, "  pop BP") ||
       !emit(&context, "  ret"))
     goto done;
-  if (options != NULL && options->emit_debug)
+  if (context.emit_debug)
     program->nodes[program->count - 1].debug_function_end = true;
   if (!emit_jump_tables(&context))
     goto done;
@@ -6283,6 +6287,7 @@ bool lower_module_to_vircon_ir(const ValidatedModule *validated, VirconIrProgram
   bool needs_unsigned_division = false, needs_memory_copy = false, needs_memory_fill = false;
   bool memory_can_grow = false;
   startup.program = program;
+  startup.emit_debug = options != NULL && options->emit_debug;
   startup.diagnostics = diagnostics;
   startup.memory_bytes = memory_bytes;
   for (index = 0; index < validated->module->function_count; ++index) {
@@ -6294,7 +6299,7 @@ bool lower_module_to_vircon_ir(const ValidatedModule *validated, VirconIrProgram
     }
   }
   startup.memory_can_grow = memory_can_grow;
-  function_label(validated->module, validated->entry, entry_label, sizeof(entry_label));
+  function_label(&startup, validated->entry, entry_label, sizeof(entry_label));
   if (!emit_label(&startup, "__wasm_entry") || !initialize_data(validated, &startup) ||
       !emit(&startup, "  mov R1, %u", validated->module->memory_initial_pages) ||
       !emit(&startup, "  mov [%u], R1", VIRCON_WASM_MEMORY_PAGES_WORD) ||

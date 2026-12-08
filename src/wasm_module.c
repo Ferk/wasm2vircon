@@ -1689,17 +1689,80 @@ static bool read_tables(BinaryenModuleRef source, WasmModule *module, Diagnostic
   return true;
 }
 
-/* Finds the public export name when Binaryen has no retained name-section name.
- */
-/* Finds the public export name associated with one internal function name. */
-static const char *exported_function_name(const WasmModule *module, const char *internal_name) {
-  size_t index;
-  for (index = 0; index < module->export_count; ++index) {
-    const WasmExport *export_ref = &module->exports[index];
-    if (export_ref->is_function && strcmp(export_ref->value, internal_name) == 0)
+/* Prefer the selected entry export when several public names refer to it. */
+static const char *exported_function_name(const WasmModule *module, const char *internal_name,
+                                           const char *preferred) {
+  const char *name = NULL;
+  for (size_t i = 0; i < module->export_count; ++i) {
+    const WasmExport *export_ref = &module->exports[i];
+    if (!export_ref->is_function || strcmp(export_ref->value, internal_name) != 0)
+      continue;
+    if (preferred == NULL || strcmp(export_ref->name, preferred) == 0)
       return export_ref->name;
+    if (name == NULL)
+      name = export_ref->name;
   }
-  return NULL;
+  return name;
+}
+
+/* V32DBG uses assembler identifiers, and v32sim also accepts case-insensitive
+ * lookups. Keep the generated-name prefix reserved for index fallbacks. */
+static bool usable_debug_name(const char *name) {
+  /* The complete label fits the lowerer's 64-byte buffer with its NUL. */
+  const size_t max_name = 64 - sizeof("__function_");
+  const size_t prefix_size = sizeof("wasm_function_") - 1;
+  char prefix[sizeof("wasm_function_")] = {0};
+  size_t length = 0;
+  if (name == NULL || name[0] == '\0' || (name[0] >= '0' && name[0] <= '9'))
+    return false;
+  for (; name[length] != '\0'; ++length) {
+    unsigned char c = (unsigned char)name[length];
+    if (length >= max_name || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '_'))
+      return false;
+    if (length < prefix_size)
+      prefix[length] = (char)tolower(c);
+  }
+  return strcmp(prefix, "wasm_function_") != 0 &&
+         strncmp(prefix, "__wasm_", sizeof("__wasm_") - 1) != 0 &&
+         strncmp(prefix, "__function_", sizeof("__function_") - 1) != 0;
+}
+
+static int compare_debug_names(const void *left, const void *right) {
+  const WasmFunction *a = *(WasmFunction *const *)left;
+  const WasmFunction *b = *(WasmFunction *const *)right;
+  const unsigned char *x = (const unsigned char *)a->debug_name;
+  const unsigned char *y = (const unsigned char *)b->debug_name;
+  while (*x != '\0' && tolower(*x) == tolower(*y)) {
+    ++x;
+    ++y;
+  }
+  return tolower(*x) - tolower(*y);
+}
+
+static bool disambiguate_debug_names(WasmModule *module, Diagnostics *diagnostics) {
+  WasmFunction **named = calloc(module->function_count, sizeof(*named));
+  if (module->function_count != 0 && named == NULL) {
+    diagnostics_error(diagnostics, "out of memory resolving debug function names");
+    return false;
+  }
+  size_t count = 0;
+  for (size_t i = 0; i < module->function_count; ++i)
+    if (module->functions[i].debug_name != NULL)
+      named[count++] = &module->functions[i];
+  if (count > 1)
+    qsort(named, count, sizeof(*named), compare_debug_names);
+  for (size_t i = 0; i < count;) {
+    size_t end = i + 1;
+    while (end < count && compare_debug_names(&named[i], &named[end]) == 0)
+      ++end;
+    if (end > i + 1)
+      for (size_t j = i; j < end; ++j)
+        named[j]->debug_name = NULL;
+    i = end;
+  }
+  free(named);
+  return true;
 }
 
 /* Copies scalar global declarations before decoding expressions that use them. */
@@ -2263,11 +2326,17 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     out->name = copy_string(BinaryenFunctionGetName(function));
     if (out->name == NULL)
       goto fail;
-    out->diagnostic_name =
-        copy_string(has_descriptive_function_name(out->name) ? out->name : exported_function_name(module, out->name));
+    const char *export_name = exported_function_name(module, out->name, emit_debug ? entry_name : NULL);
+    out->diagnostic_name = copy_string(has_descriptive_function_name(out->name) ? out->name : export_name);
     import_module = BinaryenFunctionImportGetModule(function);
     out->is_import = import_module != NULL && import_module[0] != '\0';
     if (!out->is_import) {
+      if (emit_debug) {
+        if (usable_debug_name(export_name))
+          out->debug_name = export_name;
+        else if (usable_debug_name(out->name))
+          out->debug_name = out->name;
+      }
       /* Cleanup may remove functions, so the new ordinal is not a reliable
        * fallback when the original name could not be matched. */
       source_location = wasm_dwarf_find_function(&dwarf, out->name, normalized_input ? SIZE_MAX : defined_index);
@@ -2322,6 +2391,8 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
       goto fail;
   }
   if (!read_data_segments(source, module, metadata.active_data_offsets_are_i32_const, diagnostics))
+    goto fail;
+  if (emit_debug && !disambiguate_debug_names(module, diagnostics))
     goto fail;
   if (!map_expression_locations(source, (const unsigned char *)contents, &dwarf, &tags, diagnostics))
     goto fail;

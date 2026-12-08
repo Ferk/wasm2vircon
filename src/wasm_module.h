@@ -189,6 +189,7 @@ typedef struct WasmFunction {
   size_t index;
   char *name;
   char *diagnostic_name;
+  const char *debug_name; /* Borrows an export or internal name. */
   /* Best function-level source location recovered from input DWARF. */
   char *source_file;
   uint32_t source_line, source_column;

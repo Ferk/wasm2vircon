@@ -87,7 +87,7 @@ function(run_debug_simulator marked commands)
   file(WRITE "${marked}.commands" "${commands}")
   execute_process(COMMAND "${V32SIM}" --batch --errorcheck --exit-status --fast
     --cart-c-debug "${marked}.vbin.debug" --fixed-clock --seed=1 --max-frames=120
-    --biosfile "${V32SIM_BIOS}" --entry-point 0x10000004 "${marked}.v32"
+    --biosfile "${V32SIM_BIOS}" --entry-point 0x10000004 ${ARGN} "${marked}.v32"
     INPUT_FILE "${marked}.commands" TIMEOUT 20
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
   string(APPEND output "${error}")
@@ -107,8 +107,8 @@ foreach(level IN ITEMS 0 2)
   foreach(file IN ITEMS "${marked}.asm" "${marked}.ir")
     file(READ "${file}" assembly)
     foreach(fragment IN ITEMS ";@lang wasm" ";@src -" ";@src fixture.zig:37:0"
-        "__function_wasm_0:" ";@fn __function_wasm_0"
-        ";@src fixture.zig:38:0" ";@src fixture.zig:42:0" "__function_wasm_1:")
+        "__function_main:" ";@fn __function_main"
+        ";@src fixture.zig:38:0" ";@src fixture.zig:42:0" "__function_worker:")
       string(FIND "${assembly}" "${fragment}" found)
       if(found EQUAL -1)
         message(FATAL_ERROR "${file} is missing: ${fragment}")
@@ -116,7 +116,7 @@ foreach(level IN ITEMS 0 2)
     endforeach()
   endforeach()
   file(READ "${unmarked}.asm" assembly)
-  if(assembly MATCHES ";@" OR assembly MATCHES "__function_wasm_")
+  if(assembly MATCHES ";@" OR assembly MATCHES "__function_")
     message(FATAL_ERROR "-g0 left debug records in ${unmarked}.asm")
   endif()
   run_checked("${ASSEMBLE}" -o "${marked}.official.vbin" "${marked}.asm")
@@ -126,15 +126,15 @@ foreach(level IN ITEMS 0 2)
     run_checked("${V32AS}" -g -o "${marked}.vbin" "${marked}.asm")
     run_checked("${CMAKE_COMMAND}" -E compare_files "${marked}.vbin" "${unmarked}.vbin")
     file(READ "${marked}.vbin.debug" sidecar)
-    if(NOT sidecar MATCHES "0x20000000,-,0" OR NOT sidecar MATCHES "fixture.zig,37,wasm_0" OR
-        NOT sidecar MATCHES "fixture.zig,38,wasm_0")
+    if(NOT sidecar MATCHES "0x20000000,-,0" OR NOT sidecar MATCHES "fixture.zig,37,main" OR
+        NOT sidecar MATCHES "fixture.zig,38,main")
       message(FATAL_ERROR "unexpected V32DBG sidecar:\n${sidecar}")
     endif()
     if(V32SIM AND V32SIM_BIOS AND PACKROM)
       run_debug_simulator("${marked}" "break fixture.zig:37\ncontinue\nset mode = src\nstep\nstep\nbt\nquit\n")
       if(NOT output MATCHES "triggered on .*fixture.zig:37" OR
           NOT output MATCHES "\\[step\\] fixture.zig:38[^\n]*\n\\[step\\] fixture.zig:42" OR
-          NOT output MATCHES "#0 +wasm_1" OR NOT output MATCHES "#1 +wasm_0")
+          NOT output MATCHES "#0 +worker" OR NOT output MATCHES "#1 +main")
         message(FATAL_ERROR "v32sim did not step within the caller and into the callee:\n${output}")
       endif()
     endif()
@@ -147,6 +147,8 @@ if(CLANG AND WASM_LD)
     "${TESTS_DIR}/dwarf/clang-stepping.c" -o "${work}/clang-stepping.o")
   run_checked("${WASM_LD}" --no-entry --export=debug_entry
     -o "${work}/clang-stepping.wasm" "${work}/clang-stepping.o")
+  run_checked("${WASM_LD}" --no-entry --export=debug_entry --strip-debug
+    -o "${work}/clang-stripped.wasm" "${work}/clang-stepping.o")
   file(READ "${work}/clang-stepping.wasm" linked HEX)
   if(NOT linked MATCHES "10[89abcdef][0-9a-f]80808000")
     message(FATAL_ERROR "linked Clang fixture lacks a padded call immediate")
@@ -165,12 +167,44 @@ if(CLANG AND WASM_LD)
       run_checked("${V32AS}" -g -o "${marked}.vbin" "${marked}.asm")
       run_debug_simulator("${marked}" "break clang-stepping.c:8\ncontinue\nset mode = src\nnext\nnext\nbt\nquit\n")
       if(NOT output MATCHES "triggered on .*clang-stepping[.]c:8" OR
-          NOT output MATCHES "clang-stepping[.]c:9[^\n]*wasm_0" OR
-          NOT output MATCHES "clang-stepping[.]c:10[^\n]*wasm_0")
+          NOT output MATCHES "clang-stepping[.]c:9[^\n]*debug_entry" OR
+          NOT output MATCHES "clang-stepping[.]c:10[^\n]*debug_entry")
         message(FATAL_ERROR "v32sim did not step across the Clang caller's statements:\n${output}")
+      endif()
+
+      # A source breakpoint and the stripped code symbol resolve to the same PC.
+      set(stripped "${marked}-stripped")
+      run_checked("${TOOL}" -g "-O${level}" --check-ir --entry debug_entry
+        "${work}/clang-stripped.wasm" -o "${stripped}.asm")
+      run_checked("${V32AS}" -g -o "${stripped}.vbin" "${stripped}.asm")
+      run_checked("${CMAKE_COMMAND}" -E compare_files "${marked}.vbin" "${stripped}.vbin")
+      run_debug_simulator("${marked}" "break debug_entry\ncontinue\nbt\nquit\n")
+      if(NOT output MATCHES "triggered on (0x[0-9A-Fa-f]+)" OR NOT output MATCHES "#0 +debug_entry")
+        message(FATAL_ERROR "${marked}.v32 did not break at debug_entry and show its name:\n${output}")
+      endif()
+      string(REGEX MATCH "triggered on (0x[0-9A-Fa-f]+)" hit "${output}")
+      set(dwarf_address "${CMAKE_MATCH_1}")
+      file(READ "${stripped}.vbin.sym" symbols)
+      if(NOT symbols MATCHES "F,debug_entry,${dwarf_address},[1-9][0-9]*,")
+        message(FATAL_ERROR "${stripped}.vbin.sym is missing the debug_entry symbol at ${dwarf_address}")
+      endif()
+      run_debug_simulator("${stripped}" "continue\n" "--expect-reach=debug_entry")
+      if(NOT output MATCHES "EXPECT REACHED debug_entry .*ip=${dwarf_address}")
+        message(FATAL_ERROR "v32sim did not reach the stripped function at ${dwarf_address}:\n${output}")
       endif()
     endif()
   endforeach()
+endif()
+
+# Names that collide under v32sim's case-insensitive lookup use unique indices.
+file(READ "${TESTS_DIR}/dwarf/accepted.wat" collision)
+string(REPLACE "$worker" "$Main" collision "${collision}")
+file(WRITE "${work}/collision.wat" "${collision}")
+run_checked("${WASM_AS}" "${work}/collision.wat" --debuginfo -o "${work}/collision.wasm")
+run_checked("${TOOL}" -g --check-ir "${work}/collision.wasm" -o "${work}/collision.asm")
+file(READ "${work}/collision.asm" assembly)
+if(NOT assembly MATCHES "__function_wasm_function_0:" OR NOT assembly MATCHES "__function_wasm_function_1:")
+  message(FATAL_ERROR "case-insensitive debug name collision did not fall back to unique indices")
 endif()
 
 # CSE removes the add of zero in main. Only the unchanged worker keeps its mapping.

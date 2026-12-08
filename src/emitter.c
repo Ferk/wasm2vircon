@@ -135,16 +135,14 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
   }
   if (node->debug_function_entry) {
     if (debug->function != NULL || node->kind != VIRCON_IR_NODE_LABEL || node->name == NULL ||
-        strncmp(node->name, "__wasm_function_", strlen("__wasm_function_")) != 0)
+        strncmp(node->name, "__function_", 11) != 0)
       return false;
     debug->function = node->name;
-    if (fprintf(file, "__function_wasm_%s:\n", node->name + strlen("__wasm_function_")) < 0)
-      return false;
   }
   if (!emit_node(file, node))
     return false;
   if (node->debug_function_end) {
-    if (debug->function == NULL || fprintf(file, ";@fn __function_wasm_%s\n;@src -\n", debug->function + strlen("__wasm_function_")) < 0)
+    if (debug->function == NULL || fprintf(file, ";@fn %s\n;@src -\n", debug->function) < 0)
       return false;
     *debug = (DebugEmission){0};
   }

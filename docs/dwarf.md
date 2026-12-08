@@ -42,8 +42,12 @@ encodings cannot be verified, keep their function-entry anchors. Startup and
 shared runtime code have no source location. Variable inspection still
 requires DWARF variable and location records.
 
-With stripped input, `-g` still emits generated function aliases in assembly
-that can be exported using the assembler's symbol listing. `-g0` disables the
-records and is the default. The flag is independent of optimization levels.
-The official assembler accepts the annotated assembly, and the debug records
-and aliases leave the assembled program bytes identical.
+With `-g`, a function uses its export name or retained Wasm name when it is
+a unique debugger identifier. Missing, unsupported, or ambiguous names
+use `wasm_function_INDEX`. With DWARF, use `break NAME` at the debugger
+prompt. A stripped build still has named code symbols in the assembler's
+`.vbin.sym` sidecar, which v32sim can use with `--expect-reach=NAME`.
+`-g0` disables the records and is the default. The flag is independent of
+optimization levels.
+The official assembler accepts the annotated assembly. Debug names and
+records leave the assembled program bytes identical.
