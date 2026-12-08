@@ -53,6 +53,29 @@ if(NOT result EQUAL 0)
   message(FATAL_ERROR "DWARF fixture assembly failed: ${error}")
 endif()
 
+execute_process(COMMAND "${TOOL}" "${work}/debug.wasm" -g --check-ir -o "${work}/marked.asm"
+  RESULT_VARIABLE result ERROR_VARIABLE error)
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "debug marker emission failed: ${error}")
+endif()
+file(READ "${work}/marked.asm" marked)
+foreach(fragment IN ITEMS ";@lang wasm" ";@src -" "__function_wasm_" ";@src fixture.zig:37")
+  string(FIND "${marked}" "${fragment}" found)
+  if(found EQUAL -1)
+    message(FATAL_ERROR "missing debug marker: ${fragment}")
+  endif()
+endforeach()
+execute_process(COMMAND "${ASSEMBLE}" -o "${work}/marked.vbin" "${work}/marked.asm"
+  RESULT_VARIABLE result ERROR_VARIABLE error)
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "marked assembly failed: ${error}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${work}/debug.vbin" "${work}/marked.vbin"
+  RESULT_VARIABLE result)
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "debug records changed assembled program bytes")
+endif()
+
 # The inspection report exposes sections and the recovered function source.
 execute_process(COMMAND "${TOOL}" --report-profile "${work}/debug.wasm"
   RESULT_VARIABLE result OUTPUT_VARIABLE profile ERROR_VARIABLE error)

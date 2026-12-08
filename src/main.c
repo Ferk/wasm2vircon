@@ -220,6 +220,7 @@ static void print_usage(FILE *stream) {
           "      --                     Treat remaining arguments as filenames.\n"
           "\n"
           "Inspection:\n"
+          "  -g, -g0                    Enable or disable function debug records.\n"
           "      --validate-only        Validate without writing assembly.\n"
           "      --report-profile       Print module inventory, DWARF summary and Wasm;\n"
           "                             does not imply VirconWasm compatibility.\n"
@@ -294,6 +295,7 @@ int main(int argc, char **argv) {
   bool validate_only = false;
   bool report_profile = false;
   bool verbose = false;
+  bool debug = false, debug_given = false;
   bool list_passes = false, backend_options_given = false;
   bool dump_stage_given = false;
   IrInspection inspection = {.stage = IR_FINAL};
@@ -394,6 +396,11 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[index], "--list-passes") == 0) {
       list_passes = true;
+      continue;
+    }
+    if (strcmp(argv[index], "-g") == 0 || strcmp(argv[index], "-g0") == 0) {
+      debug = strcmp(argv[index], "-g") == 0;
+      debug_given = true;
       continue;
     }
     if (strcmp(argv[index], "--check-ir") == 0) {
@@ -528,6 +535,10 @@ int main(int argc, char **argv) {
     diagnostics_error(&diagnostics, "--dump-after requires --dump-ir=FILE");
     goto done;
   }
+  if ((validate_only || report_profile) && debug_given) {
+    diagnostics_error(&diagnostics, "-g and -g0 require translation mode");
+    goto done;
+  }
   if ((validate_only || report_profile) && (inspection.path != NULL || inspection.check)) {
     diagnostics_error(&diagnostics, "IR inspection requires translation mode");
     goto done;
@@ -629,7 +640,7 @@ int main(int argc, char **argv) {
   }
   if (verbose)
     diagnostics_note(&diagnostics, "writing assembly to '%s'", output_path);
-  if (!emit_vircon_assembly(&program, output_path, &diagnostics))
+  if (!emit_vircon_assembly(&program, output_path, debug, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE)
     stats.times_ms[4] = cpu_time_ms();

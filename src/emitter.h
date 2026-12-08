@@ -7,7 +7,7 @@
 #include "vircon_ir.h"
 
 /* Writes program to path, reporting a file error through diagnostics. */
-bool emit_vircon_assembly(const VirconIrProgram *program, const char *path, Diagnostics *diagnostics);
+bool emit_vircon_assembly(const VirconIrProgram *program, const char *path, bool debug, Diagnostics *diagnostics);
 /* Writes an assembly-shaped IR snapshot with compiler metadata. */
 bool write_vircon_ir_dump(FILE *stream, const VirconIrProgram *program, const char *stage);
 

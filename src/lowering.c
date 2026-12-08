@@ -6171,7 +6171,14 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   function_label(validated->module, function, label, sizeof(label));
   snprintf(context.return_label, sizeof(context.return_label), "__wasm_return_%zu",
            function_index(validated->module, function));
-  if (!emit_label(&context, label) || !emit(&context, "  push BP") || !emit(&context, "  mov BP, SP") ||
+  if (!emit_label(&context, label))
+    goto done;
+  VirconIrNode *entry_node = &program->nodes[program->count - 1];
+  entry_node->is_wasm_function = true;
+  entry_node->source_file = function->source_file;
+  entry_node->source_line = function->source_line;
+  entry_node->source_column = function->source_column;
+  if (!emit(&context, "  push BP") || !emit(&context, "  mov BP, SP") ||
       !emit(&context, "  isub SP, %zu", frame_slots) || !initialize_function_locals(&context, local_words))
     goto done;
   for (size_t i = function->param_count; i < context.local_alignment_count; ++i)

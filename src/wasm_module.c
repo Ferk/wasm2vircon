@@ -1927,6 +1927,7 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
   WasmBinaryMetadata metadata;
   WasmDwarfInfo dwarf = {0};
   size_t defined_index = 0;
+  bool normalized_input = false;
   memset(module, 0, sizeof(*module));
   if (!read_file(path, &contents, &size, diagnostics))
     return false;
@@ -1972,6 +1973,7 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     }
     source = normalized;
     metadata = normalized_metadata;
+    normalized_input = true;
   }
   if (!read_memory_metadata(source, metadata.memory_count, module, diagnostics))
     goto fail;
@@ -2014,7 +2016,10 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     import_module = BinaryenFunctionImportGetModule(function);
     out->is_import = import_module != NULL && import_module[0] != '\0';
     if (!out->is_import) {
-      source_location = wasm_dwarf_find_function(&dwarf, out->name, defined_index++);
+      /* Cleanup may remove functions, so the new ordinal is not a reliable
+       * fallback when the original name could not be matched. */
+      source_location = wasm_dwarf_find_function(&dwarf, out->name, normalized_input ? SIZE_MAX : defined_index);
+      ++defined_index;
       if (source_location != NULL && source_location->file != NULL) {
         out->source_file = copy_string(source_location->file);
         if (out->source_file == NULL)

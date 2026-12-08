@@ -141,6 +141,11 @@ typedef struct VirconIrNode {
   char *comment;
   /* Nonzero only for the compiler prologue SETS that zeros BP-relative locals. */
   uint32_t frame_zero_words;
+  /* Set only on Wasm function entry labels. Source paths are borrowed from
+   * the decoded module and describe the function, not each instruction. */
+  bool is_wasm_function;
+  const char *source_file;
+  uint32_t source_line, source_column;
 } VirconIrNode;
 
 /* Growable sequence of structured V32 IR nodes. */

@@ -27,8 +27,8 @@ build driver used by the cartridge:
 
 - a compiler/toolchain that emits a compatible freestanding Wasm module—for
   example Clang plus `wasm-ld` for C/C++, TinyGo, Zig, Rust, or AssemblyScript;
-- the official Vircon32 `assemble` and `packrom` tools, regardless of source
-  language;
+- `assemble` or `v32as` for assembly, and the official `packrom` tool,
+  regardless of source language;
 - `png2vircon` and `wav2vircon` only when the cartridge uses PNG textures or
   WAV sounds; and
 - the build driver chosen by the project, such as CMake, Cargo, Zig's build
@@ -213,6 +213,27 @@ notation with annotations for linear-memory operands and bulk frame zeroing.
 Existing files are protected. A skipped pass gives a snapshot of the IR at
 the point where that pass would have run. `--check-ir` reports structural
 errors with the stage and node index.
+
+Use `-g` to emit V32DBG function records and, when supported input DWARF is
+available, the first usable source location for each function. For example:
+
+```sh
+wasm2vircon game.wasm -g -e vircon_main -o game.asm
+v32as -g program -o game.vbin game.asm
+```
+
+Keep the resulting `game.vbin.debug` and `game.vbin.sym` beside `game.v32`
+for v32sim. Debug aliases use `__function_wasm_N`, where N is the decoded
+function index. The records provide function-level source anchors. Statement
+stepping and variable inspection need more precise metadata. Debug emission
+defaults to off and `-g0` disables it explicitly.
+
+CMake looks for `assemble` first and falls back to `v32as`. Set
+`VIRCON_ASSEMBLE_EXECUTABLE` for the compiler test suite or
+`ASSEMBLE_EXECUTABLE` for CMake examples and the benchmark collector to
+choose a specific executable. The Rust and AssemblyScript examples accept
+`ASSEMBLE_EXECUTABLE` in the environment. The Zig example accepts
+`zig build -Dassembler=v32as`.
 
 Long options taking values also accept `--option=value`; `--` ends option
 parsing for filenames beginning with a hyphen. `-h` and `-V` are aliases for
