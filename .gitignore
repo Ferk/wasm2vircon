@@ -1,4 +1,7 @@
 /build/
+/build-*/
+/generated/
+/man/wasm2vircon.1
 
 /CMakeFiles/
 /Testing/
@@ -7,6 +10,11 @@ cmake_*.cmake
 CTestTestfile.cmake
 DartConfiguration.tcl
 Makefile
+/build.ninja
+/.ninja_log
+/.ninja_deps
+/compile_commands.json
+/install_manifest*.txt
 
 *.rom.xml
 *obj

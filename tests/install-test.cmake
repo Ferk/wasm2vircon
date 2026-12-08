@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.20)
+# An absolute install destination intentionally bypasses --prefix. Do not write
+# to a user's configured system path when exercising a temporary installation.
+foreach(directory IN ITEMS "${BINDIR}" "${MANDIR}" "${DOCDIR}")
+  if(IS_ABSOLUTE "${directory}")
+    message(STATUS "Skipping staged install test for absolute destination: ${directory}")
+    return()
+  endif()
+endforeach()
+string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef suffix)
+set(prefix "${CMAKE_CURRENT_BINARY_DIR}/install-test-${suffix}/prefix with spaces")
+# Keep a developer's real install manifest intact after this smoke test.
+set(manifest "${BUILD_DIR}/install_manifest.txt")
+set(had_manifest FALSE)
+if(EXISTS "${manifest}")
+  set(had_manifest TRUE)
+  file(READ "${manifest}" saved_manifest)
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=DESTDIR
+  "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --prefix "${prefix}" --config "${CONFIGURATION}"
+  RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if(had_manifest)
+  file(WRITE "${manifest}" "${saved_manifest}")
+else()
+  file(REMOVE "${manifest}")
+endif()
+if(NOT status EQUAL 0)
+  message(FATAL_ERROR "staged install failed: ${output}${error}")
+endif()
+foreach(path IN ITEMS "${BINDIR}/${BINARY_NAME}" "${MANDIR}/man1/wasm2vircon.1"
+    "${DOCDIR}/README.md" "${DOCDIR}/LICENSE" "${DOCDIR}/docs/v32-wasm-reference.md"
+    "${DOCDIR}/docs/v32-c-api.md")
+  if(NOT EXISTS "${prefix}/${path}")
+    message(FATAL_ERROR "installation is missing ${path}")
+  endif()
+endforeach()
+execute_process(COMMAND "${prefix}/${BINDIR}/${BINARY_NAME}" --version
+  RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if(NOT status EQUAL 0 OR NOT output STREQUAL "wasm2vircon ${EXPECTED_VERSION}\n" OR NOT error STREQUAL "")
+  message(FATAL_ERROR "installed executable failed: ${output}${error}")
+endif()
+file(READ "${prefix}/${MANDIR}/man1/wasm2vircon.1" manual)
+string(FIND "${manual}" "wasm2vircon ${EXPECTED_VERSION}" found)
+if(found EQUAL -1 OR manual MATCHES "@PROJECT_VERSION@")
+  message(FATAL_ERROR "installed manual has a stale or unexpanded version")
+endif()
+file(REMOVE_RECURSE "${CMAKE_CURRENT_BINARY_DIR}/install-test-${suffix}")

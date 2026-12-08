@@ -132,6 +132,52 @@ This creates `build/wasm2vircon`. Confirm the command-line interface with:
 build/wasm2vircon --help
 ```
 
+### Installing
+
+CMake installs the executable, a generated section-1 manual, and the README,
+license and reference documents. For a user-local install:
+
+```sh
+cmake --install build --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+wasm2vircon --version
+man wasm2vircon
+```
+
+Keep the PATH setting in your shell configuration if that directory is not
+already included. A system install uses CMake's default prefix (`/usr/local`
+on Unix) and may require privileges. `cmake --build build --target install`
+uses the prefix configured with `-DCMAKE_INSTALL_PREFIX=/your/prefix`.
+The standard `CMAKE_INSTALL_BINDIR`, `CMAKE_INSTALL_MANDIR` and
+`CMAKE_INSTALL_DOCDIR` settings customize destinations; `DESTDIR` supports
+staged packaging on Unix. The build does not modify PATH or install Binaryen's
+shared library; a dynamic build needs that dependency available at runtime.
+
+The manual is generated from [its source template](man/wasm2vircon.1.in) during
+configuration, using the same project version as `--version`. No manpage
+generator or formatter is required to build or install it. Before installing,
+view it with `man -l build/man/wasm2vircon.1`; the `manpage` build target is
+also available.
+
+### Command-line interface
+
+`wasm2vircon --help` groups every option and includes examples. Existing
+commands using `--entry NAME` and `-o FILE` remain supported. Translation
+without `-o` writes beside the input, replacing its extension with `.asm`:
+
+```sh
+wasm2vircon game.wasm
+wasm2vircon game.wasm -e vircon_main --output game.asm
+wasm2vircon --validate-only game.wasm --entry=vircon_main
+wasm2vircon game.wasm --input-optimization cleanup --optimization-remarks
+```
+
+Long options taking values also accept `--option=value`; `--` ends option
+parsing for filenames beginning with a hyphen. `-h` and `-V` are aliases for
+`--help` and `--version`. Inspection modes write to stdout and do not produce
+assembly. Exit status is 0 for success, 1 for compilation or file errors, and
+2 for invalid usage. See `man wasm2vircon` for the complete option reference.
+
 ### Windows with MSYS2
 
 Open the **MSYS2 UCRT64** terminal and install the matching native toolchain,
@@ -146,6 +192,11 @@ pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x
 /ucrt64/bin/cmake --build build-ucrt64
 ./build-ucrt64/wasm2vircon.exe --help
 ```
+
+To install into the active UCRT64 prefix, run
+`/ucrt64/bin/cmake --install build-ucrt64 --prefix "$(cygpath -m /ucrt64)"`.
+Its `bin` directory is already on PATH in that terminal. You can instead choose
+a user-owned prefix and add its `bin` directory to PATH.
 
 If CMake reports that it cannot find Ninja, check the terminal and installation:
 

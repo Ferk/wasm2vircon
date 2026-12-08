@@ -1,0 +1,177 @@
+.TH WASM2VIRCON 1 "" "wasm2vircon @PROJECT_VERSION@" "User Commands"
+.SH NAME
+wasm2vircon \- translate restricted WebAssembly into Vircon32 assembly
+.SH SYNOPSIS
+.B wasm2vircon
+.I input.wasm
+.RI [ options ]
+.br
+.B wasm2vircon --validate-only
+.I input.wasm
+.RI [ options ]
+.br
+.B wasm2vircon --report-profile
+.I input.wasm
+.br
+.B wasm2vircon
+.RB --help | --version
+.SH DESCRIPTION
+.B wasm2vircon
+translates a freestanding wasm32 module in the supported VirconWasm v1.14
+profile into assembly for the Vircon32 fantasy console.
+It accepts compatible output from C, C++, Zig, Rust, TinyGo and AssemblyScript
+toolchains; it is not a general WebAssembly runtime or a C standard library.
+.PP
+The default entry export is
+.BR main .
+An entry takes no parameters and returns void or i32.
+Assembly is written next to the input, replacing its final filename extension
+with
+.BR .asm ,
+or appending that extension when none exists.
+An explicit output path overrides this default.
+The default path is rejected if it would overwrite the input itself.
+Existing output files are replaced.
+.PP
+The compiler runs its Binaryen input passes in process; an external
+.B wasm-opt
+executable is not required.
+Assembly is the final output of this command: use
+.BR assemble (1)
+or
+.BR v32as (1)
+to make a VBIN, then
+.BR packrom (1)
+to package a cartridge.
+.SH OPTIONS
+Options may appear before or after the input filename.
+Long options with a value accept either a space or an equals sign.
+.SS Input and output
+.TP
+.BI "-e, --entry " NAME
+Select the entry export instead of main.
+.TP
+.BI "-o, --output " FILE
+Write assembly to FILE. The short form also accepts
+.BR -oFILE .
+An output path cannot be combined with either inspection mode.
+.TP
+.B --
+End option parsing. The remaining argument is a filename, even if it starts
+with a hyphen. Exactly one input module is supported.
+.SS Inspection
+.TP
+.B --validate-only
+Decode the input, normalize and legalize supported linker artifacts, and
+validate the selected entry and reachable functions without writing assembly.
+Success prints a confirmation on standard output.
+.TP
+.B --report-profile
+Print a Binaryen-decoded module inventory and complete Wasm text to standard
+output. Also report input DWARF sections and available function source
+locations. This report does not imply acceptance by the restricted VirconWasm
+profile, and does not run the translation pipeline.
+It cannot be combined with --validate-only.
+.SS Optimization
+.TP
+.BI "--input-optimization " PROFILE
+Select an explicit Binaryen input-pass profile:
+.RS
+.TP
+.B cleanup
+Default. Remove unused module elements and run vacuum when normalization is
+needed by the frontend.
+.TP
+.B locals
+Remove unused module elements, simplify locals without introducing new
+structure, and run vacuum.
+.TP
+.B loops
+Remove unused module elements, run loop-invariant code motion, and run vacuum.
+.TP
+.B cse
+Remove unused module elements, run local common-subexpression elimination and
+instruction optimization, and run vacuum.
+.TP
+.B none
+Bypass these input passes, including unused-export cleanup.
+.RE
+.IP
+The locals, loops and cse profiles are opt-in experiments. Smaller generated
+programs are not necessarily faster: changed Wasm shapes can prevent guarded
+loop lowering. A profile may also produce instructions outside the supported
+subset. These choices do not disable wasm2vircon's own backend optimizations.
+All normalization profiles preserve the input memory image.
+.TP
+.B --skip-input-optimization
+Bypass the in-process input passes for diagnostics and testing, like the none
+profile. Cannot be combined with an explicit --input-optimization option.
+.TP
+.B --optimization-remarks
+Write input-profile and lowering decisions to standard error, including loop
+acceptance or rejection, pointer lowering, local promotion and proven-safe
+conversions. Generated assembly is unchanged.
+.SS Information
+.TP
+.B -h, --help
+Print grouped option help and examples, then exit successfully.
+.TP
+.B -V, --version
+Print the compiler version, then exit successfully.
+.SH EXAMPLES
+Translate using the default entry and output path:
+.PP
+.nf
+  wasm2vircon game.wasm
+.fi
+.PP
+Translate a frontend's vircon_main export and assemble it:
+.PP
+.nf
+  wasm2vircon game.wasm -e vircon_main -o game.asm
+  v32as game.asm -o game.vbin
+.fi
+.PP
+Validate without producing assembly:
+.PP
+.nf
+  wasm2vircon --validate-only game.wasm --entry=vircon_main
+.fi
+.PP
+Inspect an input module or compare an opt-in input profile:
+.PP
+.nf
+  wasm2vircon --report-profile game.wasm
+  wasm2vircon game.wasm --input-optimization=cse \e
+    --optimization-remarks -o game-cse.asm
+.fi
+.PP
+Translate a filename beginning with a hyphen:
+.PP
+.nf
+  wasm2vircon -o game.asm -- -game.wasm
+.fi
+.SH EXIT STATUS
+.TP
+.B 0
+Translation or inspection succeeded, or help/version was requested.
+.TP
+.B 1
+Input, validation, translation or output error.
+.TP
+.B 2
+Invalid command-line usage.
+.SH FILES
+CMake installs the executable under the selected prefix's bin directory,
+this manual under share/man/man1, and the README, license and detailed
+references under share/doc/wasm2vircon by default. Installation directories
+can be changed through CMake's GNUInstallDirs settings.
+.PP
+The installed docs/v32-wasm-reference.md describes supported instructions,
+memory layout, calling conventions and unsupported features.
+The docs/v32-c-api.md file documents the header-only C API.
+.SH SEE ALSO
+.BR assemble (1),
+.BR v32as (1),
+.BR v32opt (1),
+.BR packrom (1)

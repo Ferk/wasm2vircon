@@ -8,44 +8,87 @@
 #include "validator.h"
 #include "vircon_ir.h"
 #include "wasm_module.h"
+#include "wasm2vircon_version.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* Prints the deliberately small public command-line interface. */
+/* Keep short help scannable in an ordinary 80-column terminal. */
 static void print_usage(FILE *stream) {
-  fprintf(stream, "Usage: wasm2vircon input.wasm [--entry NAME] "
-                  "[--skip-input-optimization] [--optimization-remarks] -o output.asm\n"
-                  "       wasm2vircon --validate-only input.wasm [--entry NAME] "
-                  "[--skip-input-optimization]\n"
-                  "       wasm2vircon --report-profile input.wasm\n"
-                  "\n"
-                  "Translate the supported VirconWasm v1.14 profile into Vircon32 "
-                  "assembly.\n"
-                  "The default entry export is main; --entry selects a different "
-                  "frontend\n"
-                  "entry export. Entries may return void or i32.\n"
-                  "\n"
-                  "--validate-only performs decoding and VirconWasm validation without "
-                  "writing assembly.\n"
-                  "Binaryen normalization runs before compiler-owned processing and validation. "
-                  "--skip-input-optimization\n"
-                  "bypasses only those in-process passes for diagnostics and tests.\n"
-                  "--input-optimization=cleanup|locals|loops|cse|none selects an in-process pass profile.\n"
-                  "Cleanup is the default; locals, loops, and cse are opt-in evaluation profiles.\n"
-                  "--optimization-remarks reports lowering decisions on stderr; assembly is unchanged.\n"
-                  "--report-profile writes a Binaryen-decoded module inventory and "
-                  "complete Wasm text; it\n"
-                  "does not claim that the module is accepted by the restricted "
-                  "VirconWasm profile. It also inventories input DWARF and reports\n"
-                  "best-available function source locations. DWARF custom sections are\n"
-                  "handled before Binaryen, so unstripped frontend modules are accepted.\n");
+  fprintf(stream,
+          "wasm2vircon " WASM2VIRCON_VERSION " -- WebAssembly to Vircon32 assembly\n"
+          "\n"
+          "Usage: wasm2vircon input.wasm [options]\n"
+          "       wasm2vircon --validate-only input.wasm [options]\n"
+          "       wasm2vircon --report-profile input.wasm\n"
+          "\n"
+          "Translate the supported VirconWasm v1.14 profile. Assemble the output\n"
+          "with assemble or v32as, then package it with packrom.\n"
+          "\n"
+          "Input and output:\n"
+          "  -e, --entry NAME            Entry export (default: main; void or i32).\n"
+          "  -o, --output FILE           Write assembly to FILE (default: input.asm).\n"
+          "      --                     Treat remaining arguments as filenames.\n"
+          "\n"
+          "Inspection:\n"
+          "      --validate-only        Validate without writing assembly.\n"
+          "      --report-profile       Print module inventory, DWARF summary and Wasm;\n"
+          "                             does not imply VirconWasm compatibility.\n"
+          "\n"
+          "Optimization:\n"
+          "      --input-optimization PROFILE\n"
+          "                             Binaryen passes: cleanup (default), locals,\n"
+          "                             loops, cse, or none. Also accepts =PROFILE.\n"
+          "      --skip-input-optimization\n"
+          "                             Bypass input passes; conflicts with the above.\n"
+          "      --optimization-remarks Print lowering decisions to stderr.\n"
+          "\n"
+          "Information:\n"
+          "  -h, --help                 Show this help and exit.\n"
+          "  -V, --version              Show the compiler version and exit.\n"
+          "\n"
+          "Examples:\n"
+          "  wasm2vircon game.wasm -e vircon_main -o game.asm\n"
+          "  wasm2vircon --validate-only game.wasm --entry=vircon_main\n"
+          "  wasm2vircon game.wasm --input-optimization=cse --optimization-remarks\n"
+          "\n"
+          "Manual: man wasm2vircon. Full input profile: v32-wasm-reference.md.\n");
+}
+
+/* Replace only the basename's extension, retaining its input directory. */
+static char *default_output_path(const char *input) {
+  const char *base = input, *extension = NULL;
+  for (const char *cursor = input; *cursor != '\0'; ++cursor) {
+    if (*cursor == '/' || *cursor == '\\') {
+      base = cursor + 1;
+      extension = NULL;
+    } else if (*cursor == '.' && cursor != base)
+      extension = cursor;
+  }
+  size_t length = extension != NULL ? (size_t)(extension - input) : strlen(input);
+  /* Preserve an existing .asm suffix's case so the caller can reject an
+   * identical path even on case-insensitive Windows/macOS filesystems. */
+  const char *suffix = ".asm";
+  if (extension != NULL && strlen(extension) == 4 &&
+      (extension[1] == 'a' || extension[1] == 'A') &&
+      (extension[2] == 's' || extension[2] == 'S') &&
+      (extension[3] == 'm' || extension[3] == 'M'))
+    suffix = extension;
+  char *output = malloc(length + 5);
+  if (output != NULL) {
+    memcpy(output, input, length);
+    memcpy(output + length, suffix, 5);
+  }
+  return output;
 }
 
 /* Parses one module invocation and releases every compiler stage on exit. */
 int main(int argc, char **argv) {
   const char *input_path = NULL;
   const char *output_path = NULL;
+  char *owned_output_path = NULL;
+  bool end_options = false;
   const char *entry_name = "main";
   bool skip_input_optimization = false, explicit_input_optimization = false;
   WasmInputOptimization input_optimization = WASM_INPUT_CLEANUP;
@@ -58,7 +101,7 @@ int main(int argc, char **argv) {
   ValidatedModule validated;
   VirconIrProgram program;
   int index;
-  int status = 1;
+  int status = 2;
 
   diagnostics_init(&diagnostics, stderr);
   memset(&module, 0, sizeof(module));
@@ -66,25 +109,60 @@ int main(int argc, char **argv) {
   vircon_ir_init(&program);
 
   for (index = 1; index < argc; index++) {
-    if (strcmp(argv[index], "--help") == 0) {
+    if (end_options || argv[index][0] != '-') {
+      if (input_path != NULL) {
+        diagnostics_error(&diagnostics, "only one input Wasm module is supported");
+        goto done;
+      }
+      input_path = argv[index];
+      continue;
+    }
+    if (strcmp(argv[index], "--") == 0) {
+      end_options = true;
+      continue;
+    }
+    if (strcmp(argv[index], "--version") == 0 || strcmp(argv[index], "-V") == 0) {
+      puts("wasm2vircon " WASM2VIRCON_VERSION);
+      status = 0;
+      goto done;
+    }
+    if (strcmp(argv[index], "--help") == 0 || strcmp(argv[index], "-h") == 0) {
       print_usage(stdout);
       status = 0;
       goto done;
     }
-    if (strcmp(argv[index], "--entry") == 0) {
-      if (++index == argc) {
-        diagnostics_error(&diagnostics, "missing name after --entry");
+    if (strcmp(argv[index], "--entry") == 0 || strcmp(argv[index], "-e") == 0 ||
+        strncmp(argv[index], "--entry=", 8) == 0) {
+      if (strncmp(argv[index], "--entry=", 8) == 0)
+        entry_name = argv[index] + 8;
+      else {
+        if (++index == argc) {
+          diagnostics_error(&diagnostics, "missing name after --entry");
+          goto done;
+        }
+        entry_name = argv[index];
+      }
+      if (*entry_name == '\0') {
+        diagnostics_error(&diagnostics, "--entry requires a nonempty export name");
         goto done;
       }
-      entry_name = argv[index];
       continue;
     }
     if (strcmp(argv[index], "--skip-input-optimization") == 0) {
       skip_input_optimization = true;
       continue;
     }
-    if (strncmp(argv[index], "--input-optimization=", 21) == 0) {
-      const char *name = argv[index] + 21;
+    if (strcmp(argv[index], "--input-optimization") == 0 ||
+        strncmp(argv[index], "--input-optimization=", 21) == 0) {
+      const char *name;
+      if (strcmp(argv[index], "--input-optimization") == 0) {
+        if (++index == argc) {
+          diagnostics_error(&diagnostics, "missing profile after --input-optimization");
+          goto done;
+        }
+        name = argv[index];
+      } else
+        name = argv[index] + 21;
       if (strcmp(name, "none") == 0)
         input_optimization = WASM_INPUT_NONE;
       else if (strcmp(name, "cleanup") == 0)
@@ -116,23 +194,27 @@ int main(int argc, char **argv) {
       report_profile = true;
       continue;
     }
-    if (strcmp(argv[index], "-o") == 0) {
-      if (++index == argc) {
-        diagnostics_error(&diagnostics, "missing path after -o");
+    if (strcmp(argv[index], "-o") == 0 || strcmp(argv[index], "--output") == 0 ||
+        strncmp(argv[index], "--output=", 9) == 0 || strncmp(argv[index], "-o", 2) == 0) {
+      if (strncmp(argv[index], "--output=", 9) == 0)
+        output_path = argv[index] + 9;
+      else if (strncmp(argv[index], "-o", 2) == 0 && argv[index][2] != '\0')
+        output_path = argv[index] + 2;
+      else {
+        if (++index == argc) {
+          diagnostics_error(&diagnostics, "missing path after --output (-o)");
+          goto done;
+        }
+        output_path = argv[index];
+      }
+      if (*output_path == '\0') {
+        diagnostics_error(&diagnostics, "--output requires a nonempty path");
         goto done;
       }
-      output_path = argv[index];
       continue;
     }
-    if (argv[index][0] == '-') {
-      diagnostics_error(&diagnostics, "unknown option '%s'", argv[index]);
-      goto done;
-    }
-    if (input_path != NULL) {
-      diagnostics_error(&diagnostics, "only one input Wasm module is supported");
-      goto done;
-    }
-    input_path = argv[index];
+    diagnostics_error(&diagnostics, "unknown option '%s'", argv[index]);
+    goto done;
   }
   if (skip_input_optimization && explicit_input_optimization) {
     diagnostics_error(&diagnostics, "--skip-input-optimization and --input-optimization cannot be combined");
@@ -147,11 +229,28 @@ int main(int argc, char **argv) {
                                     "together");
     goto done;
   }
-  if (input_path == NULL || ((!validate_only && !report_profile && output_path == NULL) ||
-                             ((validate_only || report_profile) && output_path != NULL))) {
-    print_usage(stderr);
+  if (input_path == NULL) {
+    diagnostics_error(&diagnostics, "an input Wasm module is required");
     goto done;
   }
+  if ((validate_only || report_profile) && output_path != NULL) {
+    diagnostics_error(&diagnostics, "--output cannot be combined with --validate-only or --report-profile");
+    goto done;
+  }
+  if (!validate_only && !report_profile && output_path == NULL) {
+    owned_output_path = default_output_path(input_path);
+    if (owned_output_path == NULL) {
+      diagnostics_error(&diagnostics, "out of memory deriving output path");
+      status = 1;
+      goto done;
+    }
+    output_path = owned_output_path;
+    if (strcmp(output_path, input_path) == 0) {
+      diagnostics_error(&diagnostics, "default output would overwrite the input; choose a different --output path");
+      goto done;
+    }
+  }
+  status = 1;
   if (report_profile) {
     if (!wasm_module_report_profile(input_path, stdout, &diagnostics))
       goto done;
@@ -186,6 +285,9 @@ int main(int argc, char **argv) {
   status = 0;
 
 done:
+  if (status == 2)
+    fputs("Try 'wasm2vircon --help' for usage.\n", stderr);
+  free(owned_output_path);
   vircon_ir_dispose(&program);
   validated_module_dispose(&validated);
   wasm_module_dispose(&module);

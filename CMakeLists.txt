@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.20)
 
 project(wasm2vircon VERSION 0.1.0 LANGUAGES C)
 
+include(GNUInstallDirs)
+configure_file(cmake/wasm2vircon_version.h.in generated/wasm2vircon_version.h @ONLY)
+configure_file(man/wasm2vircon.1.in man/wasm2vircon.1 @ONLY)
+add_custom_target(manpage DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/man/wasm2vircon.1")
+
 # Use MinGW's C99-compatible stdio wrappers for formats such as %zu, including
 # on environments whose default Windows runtime uses older printf conventions.
 if(MINGW)
@@ -160,7 +165,7 @@ add_executable(wasm2vircon
 
 target_compile_features(wasm2vircon PRIVATE c_std_11)
 wasm2vircon_enable_warnings(wasm2vircon)
-target_include_directories(wasm2vircon PRIVATE src)
+target_include_directories(wasm2vircon PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(WASM2VIRCON_BINARYEN_INCLUDE_DIR)
   target_include_directories(wasm2vircon PRIVATE "${WASM2VIRCON_BINARYEN_INCLUDE_DIR}")
 endif()
@@ -193,6 +198,12 @@ if(WASM2VIRCON_BINARYEN_IS_STATIC)
 else()
   message(STATUS "Using dynamic Binaryen linkage with in-process normalization")
 endif()
+
+install(TARGETS wasm2vircon RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/man/wasm2vircon.1"
+  DESTINATION "${CMAKE_INSTALL_MANDIR}/man1")
+install(FILES README.md LICENSE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(DIRECTORY docs/ DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs" FILES_MATCHING PATTERN "*.md")
 
 # Normal builds should produce only the compiler. CTest's module defaults this
 # option to ON, so define the standard switch first and keep the full test
@@ -234,6 +245,24 @@ if(BUILD_TESTING)
 
   find_program(WASM_AS_EXECUTABLE wasm-as REQUIRED)
   find_program(VIRCON_ASSEMBLE_EXECUTABLE assemble REQUIRED)
+
+  add_test(NAME wasm2vircon-cli-options
+    COMMAND ${CMAKE_COMMAND}
+      -DTOOL=$<TARGET_FILE:wasm2vircon>
+      -DWASM_AS=${WASM_AS_EXECUTABLE}
+      -DTESTS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests
+      -DEXPECTED_VERSION=${PROJECT_VERSION}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli-options-test.cmake)
+  add_test(NAME wasm2vircon-install
+    COMMAND ${CMAKE_COMMAND}
+      -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+      -DCONFIGURATION=$<CONFIG>
+      -DBINARY_NAME=$<TARGET_FILE_NAME:wasm2vircon>
+      -DBINDIR=${CMAKE_INSTALL_BINDIR}
+      -DMANDIR=${CMAKE_INSTALL_MANDIR}
+      -DDOCDIR=${CMAKE_INSTALL_DOCDIR}
+      -DEXPECTED_VERSION=${PROJECT_VERSION}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/install-test.cmake)
 
   add_test(
     NAME wasm2vircon-dwarf-input
