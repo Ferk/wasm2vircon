@@ -1,0 +1,11 @@
+watch GPU_DrawingPointY == 807
+continue
+print/d GPU_DrawingPointX
+watch GPU_DrawingPointY == 808
+continue
+print/d GPU_DrawingPointX
+break __wasm_trap
+continue
+expect IP == __wasm_trap
+print/d GPU_DrawingPointY
+quit

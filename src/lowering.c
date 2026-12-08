@@ -112,6 +112,9 @@ typedef struct LoopFastPath {
   const char *rejection_reason;
   bool use_word_pointer;
   bool promote_loop_locals;
+  /* Optional pair of adjacent invariant words in a read-only loop. */
+  bool cache_invariant_words;
+  uint32_t invariant_words_local, invariant_words_offset;
   const WasmExpr *countdown_exit;
   bool needs_alignment_guard;
   bool has_invariant_loaded_base;
@@ -186,6 +189,8 @@ typedef struct Context {
    * bounds. Wasm pointers remain byte offsets; only redundant checks are
    * skipped while lowering the guarded fast copy. */
   bool fast_memory_active;
+  int fast_invariant_words_slot;
+  uint32_t fast_invariant_words_local, fast_invariant_words_offset;
   uint32_t fast_memory_base_local;
   uint32_t fast_memory_minimum_offset;
   uint32_t fast_memory_maximum_end;
@@ -2329,6 +2334,22 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
     }
   }
 
+  if (plan.valid && plan.promote_loop_locals && !scan.has_store &&
+      !scan.has_linear_memory_clobbering_import) {
+    for (index = 0; index < scan.group_count; ++index) {
+      const LoopAccessGroup *group = &scan.groups[index];
+      if (group->access_count < 2 || !group->all_word_aligned ||
+          group->maximum_end - group->minimum_offset != 8 ||
+          group->maximum_end > context->memory_bytes ||
+          scan.assignment_counts[group->base_local] != 0)
+        continue;
+      plan.cache_invariant_words = true;
+      plan.invariant_words_local = group->base_local;
+      plan.invariant_words_offset = group->minimum_offset;
+      break;
+    }
+  }
+
 done:
   free(scan.assignment_counts);
   free(scan.strides);
@@ -2575,6 +2596,23 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
   return success;
 }
 
+/* Snapshot two read-only words after a non-trapping alignment and bounds
+ * guard. A rejected address takes the original path, which may skip the loads. */
+static bool cache_loop_invariant_words(Context *context, const LoopFastPath *plan, const char *checked_label,
+                                       int slot) {
+  uint32_t offset = plan->invariant_words_offset;
+  uint32_t maximum = context->memory_bytes - offset - 8;
+  return load_slot(context, 1, local_slot(context->function, plan->invariant_words_local)) &&
+         emit(context, "  mov R3, R1") && emit(context, "  xor R3, 0x80000000") &&
+         emit(context, "  igt R3, 0x%08X", maximum ^ 0x80000000u) &&
+         emit(context, "  jt R3, %s", checked_label) &&
+         emit(context, "  mov R3, R1") && emit(context, "  and R3, 3") &&
+         emit(context, "  jt R3, %s", checked_label) &&
+         emit(context, "  shl R1, -2") && emit(context, "  iadd R1, %u", LINEAR_BASE + offset / 4) &&
+         emit(context, "  mov R3, [R1]") && store_slot(context, slot, 3) &&
+         emit(context, "  mov R3, [R1+1]") && store_slot(context, slot - 1, 3);
+}
+
 /* Duplicates one recognized loop behind a safe span guard. The normal checked
  * copy remains the semantic fallback for every unusual or invalid runtime
  * state, while the common valid path uses native aligned memory operations. */
@@ -2582,6 +2620,7 @@ static bool lower_versioned_loop(Context *context, const WasmExpr *loop,
                                  const LoopFastPath *plan, Value *value) {
   char fast_label[64], checked_label[64], join_label[64];
   unsigned entry_temp_depth = context->temp_depth;
+  int slot = plan->cache_invariant_words && entry_temp_depth <= TEMP_SLOTS - 2 ? temp_slots(context, 2) : 0;
 
   if (!fresh_label(context, "loop_fast", fast_label, sizeof(fast_label)) ||
       !fresh_label(context, "loop_checked", checked_label, sizeof(checked_label)) ||
@@ -2590,12 +2629,19 @@ static bool lower_versioned_loop(Context *context, const WasmExpr *loop,
       (plan->use_word_pointer &&
        (!emit(context, "  shl R2, -2") || !emit(context, "  iadd R2, %u", LINEAR_BASE) ||
         !emit(context, "  mov R13, R2"))) ||
-      !lower_loop_copy(context, loop, plan, fast_label, true) ||
+      (slot != 0 && !cache_loop_invariant_words(context, plan, checked_label, slot)))
+    return false;
+
+  context->fast_invariant_words_slot = slot;
+  context->fast_invariant_words_local = plan->invariant_words_local;
+  context->fast_invariant_words_offset = plan->invariant_words_offset;
+  if (!lower_loop_copy(context, loop, plan, fast_label, true) ||
       !emit(context, "  jmp %s", join_label))
     return false;
 
   /* Both copies start with identical Wasm locals. Compiler-owned temporary
    * slots may therefore be reused even though only one copy executes. */
+  context->fast_invariant_words_slot = 0;
   context->temp_depth = entry_temp_depth;
   if (!lower_loop_copy(context, loop, plan, checked_label, false) || !emit_label(context, join_label))
     return false;
@@ -3529,6 +3575,25 @@ static bool lower_load(Context *context, const WasmExpr *expression, Value *valu
   Value pointer = {0}, result = {0};
   bool proven_aligned, cached_word_address;
   int slot;
+  uint32_t base, offset;
+  if (context->fast_invariant_words_slot != 0 && expression->bytes == 4 &&
+      syntactic_pure_affine_local(expression->children[0], &base, &offset) &&
+      base == context->fast_invariant_words_local) {
+    uint64_t address = (uint64_t)offset + expression->offset;
+    uint32_t start = context->fast_invariant_words_offset;
+    if (address == start || address == (uint64_t)start + 4) {
+      if (!load_slot(context, 1, context->fast_invariant_words_slot - (address != start)))
+        return false;
+      if (retain_result_register(context, value, expression->value_type)) {
+        int reg = context->preferred_result_register;
+        return reg == 1 || emit(context, "  mov R%d, R1", reg);
+      }
+      value->slot = temp_slot(context);
+      value->type = expression->value_type;
+      value->present = true;
+      return value->slot != 0 && store_slot(context, value->slot, 1);
+    }
+  }
   proven_aligned = expression->bytes == 4 &&
                    word_access_is_proven_aligned(context, expression->children[0], expression->offset);
   if (!(proven_aligned && make_fast_word_pointer(context, expression->children[0], expression->offset, &pointer)) &&

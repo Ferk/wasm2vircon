@@ -1,0 +1,21 @@
+;; Guard failure must preserve conditional loads and preceding side effects.
+(module
+  (import "env" "vircon_gpu_set_drawing_point" (func $point (param i32 i32)))
+  (memory 1)
+  (data (i32.const 0) "\01\00\00\00\02\00\00\00\03\00\00\00\04\00\00\00")
+  (func $sum (param $fixed i32) (param $skip i32) (result i32)
+    (local $p i32) (local $i i32) (local $sum i32)
+    (loop $again
+      (local.set $sum (i32.add (local.get $sum)
+        (i32.add (i32.load (local.get $p)) (i32.load offset=4 (local.get $p)))))
+      (call $point (local.get $i) (i32.const 777))
+      (if (i32.eqz (local.get $skip))
+        (then (local.set $sum (i32.add (local.get $sum)
+          (i32.add (i32.load (local.get $fixed)) (i32.load offset=4 (local.get $fixed)))))))
+      (local.set $p (i32.add (local.get $p) (i32.const 8)))
+      (br_if $again (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 2))))
+    (local.get $sum))
+  (func (export "main")
+    (call $point (call $sum (i32.const 0) (i32.const 0)) (i32.const 807))
+    (call $point (call $sum (i32.const -4) (i32.const 1)) (i32.const 808))
+    (drop (call $sum (i32.const -4) (i32.const 0)))))
