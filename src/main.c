@@ -10,9 +10,101 @@
 #include "wasm_module.h"
 #include "wasm2vircon_version.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+typedef enum StatsFormat {
+  STATS_NONE,
+  STATS_TEXT,
+  STATS_JSON
+} StatsFormat;
+
+typedef struct CompileStats {
+  size_t reachable_functions;
+  size_t instructions_before, instructions_after;
+  size_t forwarded_loads, removed_frame_stores, allocated_operands;
+  double times_ms[5];
+} CompileStats;
+
+static double cpu_time_ms(void) {
+#ifdef _WIN32
+  /* The Windows CRT clock measures elapsed time. Query CPU time directly. */
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+    return -1;
+  uint64_t kernel_ticks = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+  uint64_t user_ticks = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
+  return ((double)kernel_ticks + (double)user_ticks) / 10000;
+#else
+  clock_t now = clock();
+  return now == (clock_t)-1 ? -1 : (double)now * 1000 / CLOCKS_PER_SEC;
+#endif
+}
+
+static size_t instruction_count(const VirconIrProgram *program) {
+  size_t count = 0;
+  for (size_t i = 0; i < program->count; ++i)
+    if (program->nodes[i].kind == VIRCON_IR_NODE_INSTRUCTION)
+      ++count;
+  return count;
+}
+
+static void print_stats(StatsFormat format, const CompileStats *stats, const char *path) {
+  static const char *const stages[] = {"frontend", "lowering", "optimization", "emission"};
+#ifdef _WIN32
+  struct _stat64 file;
+  bool have_size = _stat64(path, &file) == 0;
+#else
+  struct stat file;
+  bool have_size = stat(path, &file) == 0;
+#endif
+  if (format == STATS_JSON) {
+    printf("{\"schema_version\":1,\"reachable_functions\":%zu,"
+           "\"instructions_before\":%zu,\"instructions_after\":%zu,"
+           "\"forwarded_loads\":%zu,\"removed_frame_stores\":%zu,"
+           "\"allocated_frame_operands\":%zu,\"assembly_bytes\":",
+           stats->reachable_functions, stats->instructions_before, stats->instructions_after,
+           stats->forwarded_loads, stats->removed_frame_stores, stats->allocated_operands);
+    if (have_size)
+      printf("%" PRIdMAX, (intmax_t)file.st_size);
+    else
+      fputs("null", stdout);
+    fputs(",\"cpu_ms\":{", stdout);
+  } else {
+    fprintf(stderr, "wasm2vircon: stats: %zu reachable functions, %zu -> %zu target instructions\n"
+            "wasm2vircon: stats: %zu CFG-forwarded loads, %zu dead frame stores removed, "
+            "%zu frame operands allocated to registers\n",
+            stats->reachable_functions, stats->instructions_before, stats->instructions_after,
+            stats->forwarded_loads, stats->removed_frame_stores, stats->allocated_operands);
+    if (have_size)
+      fprintf(stderr, "wasm2vircon: stats: %" PRIdMAX " assembly bytes\n", (intmax_t)file.st_size);
+    else
+      fputs("wasm2vircon: stats: assembly size unavailable\n", stderr);
+  }
+  for (size_t i = 0; i < sizeof(stages) / sizeof(*stages); ++i) {
+    double start = stats->times_ms[i], end = stats->times_ms[i + 1];
+    bool available = start >= 0 && end >= start;
+    /* Integer milliseconds keep the JSON independent of the numeric locale. */
+    uintmax_t ms = available ? (uintmax_t)(end - start) : 0;
+    if (format == STATS_JSON) {
+      printf("%s\"%s\":", i == 0 ? "" : ",", stages[i]);
+      if (available)
+        printf("%" PRIuMAX, ms);
+      else
+        fputs("null", stdout);
+    } else if (available)
+      fprintf(stderr, "wasm2vircon: stats: %s CPU time %" PRIuMAX " ms\n", stages[i], ms);
+  }
+  if (format == STATS_JSON)
+    puts("}}");
+}
 
 /* Keep short help scannable in an ordinary 80-column terminal. */
 static void print_usage(FILE *stream) {
@@ -45,6 +137,9 @@ static void print_usage(FILE *stream) {
           "      --optimization-remarks Print lowering decisions to stderr.\n"
           "\n"
           "Information:\n"
+          "  -v, --verbose              Show compiler settings and stages on stderr.\n"
+          "      --stats                Print translation statistics on stderr.\n"
+          "      --stats=json           Write translation statistics as JSON on stdout.\n"
           "  -h, --help                 Show this help and exit.\n"
           "  -V, --version              Show the compiler version and exit.\n"
           "\n"
@@ -96,6 +191,9 @@ int main(int argc, char **argv) {
   LoweringOptions lowering_options = {0};
   bool validate_only = false;
   bool report_profile = false;
+  bool verbose = false;
+  StatsFormat stats_format = STATS_NONE;
+  CompileStats stats = {0};
   Diagnostics diagnostics;
   WasmModule module;
   ValidatedModule validated;
@@ -186,6 +284,14 @@ int main(int argc, char **argv) {
       lowering_options.optimization_remarks = true;
       continue;
     }
+    if (strcmp(argv[index], "-v") == 0 || strcmp(argv[index], "--verbose") == 0) {
+      verbose = true;
+      continue;
+    }
+    if (strcmp(argv[index], "--stats") == 0 || strcmp(argv[index], "--stats=json") == 0) {
+      stats_format = strcmp(argv[index], "--stats") == 0 ? STATS_TEXT : STATS_JSON;
+      continue;
+    }
     if (strcmp(argv[index], "--validate-only") == 0) {
       validate_only = true;
       continue;
@@ -237,6 +343,10 @@ int main(int argc, char **argv) {
     diagnostics_error(&diagnostics, "--output cannot be combined with --validate-only or --report-profile");
     goto done;
   }
+  if ((validate_only || report_profile) && stats_format != STATS_NONE) {
+    diagnostics_error(&diagnostics, "--stats requires translation mode");
+    goto done;
+  }
   if (!validate_only && !report_profile && output_path == NULL) {
     owned_output_path = default_output_path(input_path);
     if (owned_output_path == NULL) {
@@ -252,11 +362,18 @@ int main(int argc, char **argv) {
   }
   status = 1;
   if (report_profile) {
+    if (verbose)
+      diagnostics_note(&diagnostics, "reporting input profile for '%s'", input_path);
     if (!wasm_module_report_profile(input_path, stdout, &diagnostics))
       goto done;
     status = 0;
     goto done;
   }
+  if (verbose)
+    diagnostics_note(&diagnostics, "%s '%s' with entry '%s' and input optimization profile '%s'",
+                     validate_only ? "validating" : "translating", input_path, entry_name, input_optimization_name);
+  if (stats_format != STATS_NONE)
+    stats.times_ms[0] = cpu_time_ms();
   if (!wasm_module_load(input_path, entry_name, input_optimization, &module, &diagnostics)) {
     goto done;
   }
@@ -271,17 +388,42 @@ int main(int argc, char **argv) {
     status = 0;
     goto done;
   }
+  if (stats_format != STATS_NONE) {
+    stats.times_ms[1] = cpu_time_ms();
+    for (size_t i = 0; i < module.function_count; ++i)
+      if (validated.reachable[i] && !module.functions[i].is_import)
+        ++stats.reachable_functions;
+  }
   if (lowering_options.optimization_remarks)
     diagnostics_note(&diagnostics, "optimization: input profile=%s", input_optimization_name);
   if (!lower_module_to_vircon_ir(&validated, &program, &lowering_options, &diagnostics))
     goto done;
+  if (stats_format != STATS_NONE) {
+    stats.times_ms[2] = cpu_time_ms();
+    stats.instructions_before = instruction_count(&program);
+  }
+  if (verbose)
+    diagnostics_note(&diagnostics, "backend passes: local simplification, memory forwarding, dead frame store "
+                     "elimination, scalar allocation, local simplification");
   vircon_ir_optimize_local(&program);
-  vircon_ir_forward_memory(&program);
+  stats.forwarded_loads = vircon_ir_forward_memory(&program);
+  size_t before_dead_stores = program.count;
   vircon_ir_eliminate_dead_frame_stores(&program);
-  vircon_ir_allocate_scalars(&program);
+  stats.removed_frame_stores = before_dead_stores - program.count;
+  stats.allocated_operands = vircon_ir_allocate_scalars(&program);
   vircon_ir_optimize_local(&program);
+  if (stats_format != STATS_NONE) {
+    stats.times_ms[3] = cpu_time_ms();
+    stats.instructions_after = instruction_count(&program);
+  }
+  if (verbose)
+    diagnostics_note(&diagnostics, "writing assembly to '%s'", output_path);
   if (!emit_vircon_assembly(&program, output_path, &diagnostics))
     goto done;
+  if (stats_format != STATS_NONE) {
+    stats.times_ms[4] = cpu_time_ms();
+    print_stats(stats_format, &stats, output_path);
+  }
   status = 0;
 
 done:

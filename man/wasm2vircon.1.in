@@ -113,6 +113,36 @@ acceptance or rejection, pointer lowering, local promotion and proven-safe
 conversions. Generated assembly is unchanged.
 .SS Information
 .TP
+.B \-v, \-\-verbose
+Report the input, selected entry and profile, backend passes and output path
+on standard error as applicable to the selected mode.
+.TP
+.B \-\-stats
+Print statistics on standard error after successful translation.
+The summary counts reachable defined functions, target instructions before
+and after backend passes, loads rewritten by CFG memory forwarding, dead
+frame stores removed, frame operands rewritten by scalar allocation and
+assembly text bytes. Stage timings use host CPU milliseconds.
+.TP
+.B \-\-stats=json
+Write one JSON object on standard output after successful translation.
+Schema version 1 uses the fields
+.BR schema_version ,
+.BR reachable_functions ,
+.BR instructions_before ,
+.BR instructions_after ,
+.BR forwarded_loads ,
+.BR removed_frame_stores ,
+.BR allocated_frame_operands ,
+.BR assembly_bytes ,
+and
+.BR cpu_ms .
+The last field maps frontend (including validation), lowering, optimization
+and emission to integer CPU milliseconds.
+Unavailable size or timing measurements are null.
+Instruction counts exclude labels and data. Both statistics modes require
+translation mode.
+.TP
 .B -h, --help
 Print grouped option help and examples, then exit successfully.
 .TP

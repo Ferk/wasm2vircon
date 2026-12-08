@@ -172,6 +172,20 @@ wasm2vircon --validate-only game.wasm --entry=vircon_main
 wasm2vircon game.wasm --input-optimization cleanup --optimization-remarks
 ```
 
+Use `-v` or `--verbose` to see the selected entry, input optimization profile,
+backend passes and output path on stderr. `--stats` adds a human-readable
+translation summary on stderr. Use `--stats=json` for one JSON object on
+stdout, with diagnostics and optimization remarks on stderr.
+
+```sh
+wasm2vircon game.wasm --verbose --stats
+wasm2vircon game.wasm --stats=json > compile-stats.json
+```
+
+Statistics are reported after successful translation. Instruction counts are
+static and exclude labels and data. Assembly size is measured in text file
+bytes. Stage timings measure host CPU time in milliseconds.
+
 Long options taking values also accept `--option=value`; `--` ends option
 parsing for filenames beginning with a hyphen. `-h` and `-V` are aliases for
 `--help` and `--version`. Inspection modes write to stdout and do not produce

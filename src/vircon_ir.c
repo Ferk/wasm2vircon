@@ -1075,9 +1075,10 @@ static void cfg_memory_transfer(const VirconIrNode *node, const CfgMemoryWord *w
 /* Available memory/register equalities are intersected over every predecessor.
  * Backedges participate in the same fixed point; a proof from only one arm or
  * only a previous iteration cannot remove a load. No trapping check is moved. */
-void vircon_ir_forward_memory(VirconIrProgram *program) {
+size_t vircon_ir_forward_memory(VirconIrProgram *program) {
   CfgMemoryWord words[CFG_MEMORY_WORD_LIMIT];
   size_t word_count = 0, count = program->count;
+  size_t forwarded = 0;
   IrCfg cfg = {0};
   uint32_t *inputs = NULL, *outputs = NULL;
   bool *reached = NULL, changed;
@@ -1087,7 +1088,7 @@ void vircon_ir_forward_memory(VirconIrProgram *program) {
       const VirconIrOperand *operand = &node->operands[j];
       if (linear_word_operand(operand) && cfg_memory_word(words, word_count, operand) == SIZE_MAX) {
         if (word_count == CFG_MEMORY_WORD_LIMIT)
-          return;
+          return 0;
         words[word_count++] = (CfgMemoryWord){.base = operand->reg,
             .displacement = operand->has_displacement ? operand->displacement : 0};
       }
@@ -1096,7 +1097,7 @@ void vircon_ir_forward_memory(VirconIrProgram *program) {
   /* Cap this optional analysis at 64 MiB for the two state matrices. */
   if (word_count == 0 || count > (32u * 1024u * 1024u) / sizeof(uint32_t) / word_count ||
       !build_ir_cfg(program, &cfg))
-    return;
+    return 0;
   inputs = calloc(count * word_count, sizeof(*inputs));
   outputs = calloc(count * word_count, sizeof(*outputs));
   reached = calloc(count, sizeof(bool));
@@ -1142,6 +1143,7 @@ void vircon_ir_forward_memory(VirconIrProgram *program) {
       memset(&node->operands[1], 0, sizeof(node->operands[1]));
       node->operands[1].kind = VIRCON_IR_OPERAND_REGISTER;
       node->operands[1].reg = reg;
+      ++forwarded;
     }
   }
 done:
@@ -1149,6 +1151,7 @@ done:
   free(outputs);
   free(reached);
   dispose_ir_cfg(&cfg);
+  return forwarded;
 }
 
 /* Removes stores whose frame word is not live after the store. Liveness is
@@ -1332,7 +1335,8 @@ static bool scalar_unknown_memory(const VirconIrOperand *operand) {
  * SSA definition: all reaching assignments use the same allocated register.
  * Stack words left uncolored are the spills, retaining their original loads
  * and stores. This needs no edge copies or changes to the calling convention. */
-static void allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, size_t first, size_t end) {
+static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, size_t first, size_t end) {
+  size_t rewritten = 0;
   int32_t slots[FRAME_LIVENESS_SLOT_LIMIT];
   bool eligible[FRAME_LIVENESS_SLOT_LIMIT];
   size_t references[FRAME_LIVENESS_SLOT_LIMIT] = {0}, slot_count = 0, count = end - first;
@@ -1347,14 +1351,14 @@ static void allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, si
     for (size_t j = 0; j < node->operand_count; ++j) {
       const VirconIrOperand *operand = &node->operands[j];
       if (node->opcode == VIRCON_IR_OPCODE_MOV && j == 0 && scalar_unknown_memory(operand))
-        return; /* An unclassified writer can change any virtual frame word. */
+        return 0; /* An unclassified writer can change any virtual frame word. */
       int32_t slot;
       size_t index;
       if (!frame_slot_operand(operand, &slot) || slot >= 0)
         continue;
       if (!find_frame_liveness_slot(slots, slot_count, slot, &index)) {
         if (slot_count == FRAME_LIVENESS_SLOT_LIMIT)
-          return;
+          return 0;
         index = slot_count++;
         slots[index] = slot;
         eligible[index] = true;
@@ -1368,10 +1372,10 @@ static void allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, si
     }
   }
   if (slot_count == 0)
-    return;
+    return 0;
   words = (slot_count + 63u) / 64u;
   if (count > (16u * 1024u * 1024u) / sizeof(uint64_t) / words)
-    return;
+    return 0;
   uses = calloc(count * words, sizeof(uint64_t));
   definitions = calloc(count * words, sizeof(uint64_t));
   live_ins = calloc(count * words, sizeof(uint64_t));
@@ -1509,6 +1513,7 @@ static void allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, si
         memset(operand, 0, sizeof(*operand));
         operand->kind = VIRCON_IR_OPERAND_REGISTER;
         operand->reg = (VirconIrRegister)colors[index];
+        ++rewritten;
       }
     }
   }
@@ -1523,15 +1528,17 @@ done:
   free(reg_ins);
   free(reg_outs);
   free(unknown_reads);
+  return rewritten;
 }
 
 /* Compiler frames have an explicit PUSH BP prologue and one shared RET.
  * Analyze each invocation independently so unrelated functions' BP-relative
  * words never become the same virtual scalar. */
-void vircon_ir_allocate_scalars(VirconIrProgram *program) {
+size_t vircon_ir_allocate_scalars(VirconIrProgram *program) {
+  size_t rewritten = 0;
   IrCfg cfg;
   if (!build_ir_cfg(program, &cfg))
-    return;
+    return 0;
   for (size_t i = 0; i < program->count; ++i) {
     const VirconIrNode *node = &program->nodes[i];
     if (node->kind != VIRCON_IR_NODE_INSTRUCTION || node->opcode != VIRCON_IR_OPCODE_PUSH ||
@@ -1544,8 +1551,9 @@ void vircon_ir_allocate_scalars(VirconIrProgram *program) {
       ++end;
     if (end == program->count)
       break;
-    allocate_scalar_frame(program, &cfg, i, end + 1);
+    rewritten += allocate_scalar_frame(program, &cfg, i, end + 1);
     i = end;
   }
   dispose_ir_cfg(&cfg);
+  return rewritten;
 }
