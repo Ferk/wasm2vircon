@@ -368,21 +368,15 @@ function(profile_benchmarks example rom_file output_metric)
   if(NOT V32SIM_EXECUTABLE OR NOT EXISTS "${V32SIM_EXECUTABLE}" OR NOT V32SIM_BIOS OR NOT EXISTS "${V32SIM_BIOS}")
     return()
   endif()
-  execute_process(COMMAND "${V32SIM_EXECUTABLE}" --help RESULT_VARIABLE help_status OUTPUT_VARIABLE help)
-  if(NOT help_status EQUAL 0 OR NOT help MATCHES "--batch" OR NOT help MATCHES "--profile-out" OR
-     NOT help MATCHES "--fixed-clock" OR NOT help MATCHES "--fast" OR NOT help MATCHES "--seed" OR
-     NOT help MATCHES "--exit-status" OR NOT help MATCHES "--max-frames")
-    message(WARNING "Benchmark instruction profiles require a recent v32sim with --profile-out and deterministic options")
-    return()
-  endif()
   set(profile "${OUTPUT_DIR}/artifacts/${example}-tour.profile")
   set(simulation_log "${OUTPUT_DIR}/artifacts/${example}-tour.v32sim.out")
+  set(frame_stats "${OUTPUT_DIR}/artifacts/${example}-frames.csv")
   if(Python3_Interpreter_FOUND)
     set(case_results "${OUTPUT_DIR}/artifacts/${example}-tour.csv")
     execute_process(
       COMMAND "${Python3_EXECUTABLE}" -u "${CMAKE_CURRENT_LIST_DIR}/benchmark-tour.py"
         "${V32SIM_EXECUTABLE}" "${V32SIM_BIOS}" "${rom_file}" "${profile}" "${simulation_log}"
-        --label "${example}" --results "${case_results}"
+        --label "${example}" --results "${case_results}" --frame-stats "${frame_stats}"
       RESULT_VARIABLE result TIMEOUT 180)
     if(NOT result STREQUAL "0" OR NOT EXISTS "${profile}" OR NOT EXISTS "${case_results}")
       message(FATAL_ERROR "Benchmark tour simulation failed (${result}); see ${simulation_log}")
@@ -413,7 +407,7 @@ function(profile_benchmarks example rom_file output_metric)
     endforeach()
     file(APPEND "${commands}" "watch GPU_DrawingPointY == 6\ncontinue\nprint/d GPU_DrawingPointX\nprint/d GPU_DrawingPointY\nquit\n")
     execute_process(
-      COMMAND "${V32SIM_EXECUTABLE}" --batch --no-debug --errorcheck --exit-status --fast
+      COMMAND "${V32SIM_EXECUTABLE}" --batch --no-debug --errorcheck --exit-status --fast "--frame-stats=${frame_stats}"
         --fixed-clock --seed=1 --max-frames=10000
         --biosfile "${V32SIM_BIOS}" --entry-point 0x10000004
         "--profile-out=${profile}" "${rom_file}"

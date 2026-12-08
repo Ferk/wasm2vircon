@@ -22,6 +22,7 @@ def main():
     parser.add_argument("log")
     parser.add_argument("--results")
     parser.add_argument("--label", default="C")
+    parser.add_argument("--frame-stats", required=True)
     args = parser.parse_args()
 
     commands = ["gamepad0 connect", "gamepad0 start", "watch/d GPU_DrawingPointY >= 1001"]
@@ -30,7 +31,8 @@ def main():
                          "print/d GPU_DrawingPointY"))
     commands.extend(("watch GPU_DrawingPointY == 6", "continue", "print/d GPU_DrawingPointX",
                      "print/d GPU_DrawingPointY", "quit"))
-    command = [args.simulator, "--batch", "--no-debug", "--errorcheck", "--exit-status", "--fast",
+    command = [args.simulator, "--batch", "--no-debug", "--errorcheck", "--exit-status",
+               "--fast", "--frame-stats=" + args.frame_stats,
                "--fixed-clock", "--seed=1", "--max-frames=10000", "--biosfile", args.bios,
                "--entry-point", "0x10000004", "--profile-out=" + args.profile, args.rom]
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

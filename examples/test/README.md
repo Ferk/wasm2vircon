@@ -66,6 +66,12 @@ That form writes to `build/optimization-baseline/` by default and accepts
 `-DOUTPUT_DIR=...` to preserve multiple runs for comparison. Both forms use
 the same runner and workload.
 
+The collector saves `artifacts/<example>-frames.csv` alongside the address
+profile and live case results. It includes per-frame CPU cycles, GPU activity,
+and the reason each frame ended. Tours use `--fast`. Their watchpoints and
+address profiling disable Turbo's polling-loop fast-forward, and Turbo skipped
+no draws or cycles in the measured AssemblyScript tour.
+
 In script mode the options are `EXAMPLES` and `ENABLE_V32SIM`; the
 `BENCHMARK_EXAMPLES` and `BENCHMARK_ENABLE_V32SIM` names apply to the CTest
 configuration above. CTest cache settings do not carry over to a separate

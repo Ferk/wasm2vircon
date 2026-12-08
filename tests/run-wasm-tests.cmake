@@ -190,7 +190,12 @@ foreach(case_dir IN LISTS case_directories)
 
   if(case_outcome STREQUAL "accept")
     run_checked("${case_name}: wasm2vircon" ${compiler_arguments})
-    run_checked("${case_name}: assemble" "${ASSEMBLE}" -o "${case_output}/${program_name}.vbin" "${asm_file}")
+    set(assembler_flags)
+    if(TEST_MODE STREQUAL "simulator")
+      set(assembler_flags -g program)
+    endif()
+    run_checked("${case_name}: assemble" "${ASSEMBLE}" ${assembler_flags}
+      -o "${case_output}/${program_name}.vbin" "${asm_file}")
     if(NOT case_expectations STREQUAL "")
       require_fragments("${case_name}" "${case_dir}/${case_expectations}" "${asm_file}" "assembly")
     endif()
@@ -210,7 +215,8 @@ foreach(case_dir IN LISTS case_directories)
       file(WRITE "${rom_xml}" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rom-definition version=\"1.0\"><rom type=\"cartridge\" title=\"Wasm Test\" version=\"1.0\"/><binary path=\"${program_name}.vbin\"/><textures/><sounds/></rom-definition>\n")
       run_checked("${case_name}: packrom" "${PACKROM}" -o "${rom_file}" "${rom_xml}")
       execute_process(
-        COMMAND "${V32SIM}" --batch --no-debug --errorcheck --exit-status --fast
+        COMMAND "${V32SIM}" --batch --errorcheck --exit-status --fast
+          --cart-asm-debug "${case_output}/${program_name}.vbin.debug"
           --fixed-clock --seed=1 --max-frames=120 --biosfile "${V32SIM_BIOS}"
           --entry-point 0x10000004 "${rom_file}"
         INPUT_FILE "${case_dir}/${case_sim_commands}"
