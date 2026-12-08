@@ -62,11 +62,12 @@ with a hyphen. Exactly one input module is supported.
 .SS Inspection
 .TP
 .B \-g, \-g0
-Enable or disable V32DBG function records. The last flag wins and the default
-is off. With debug records enabled, v32as -g produces function symbols and
-function-level source anchors from supported input DWARF. Keep its sidecars
-beside the cartridge for v32sim. Debug records preserve the program bytes
-produced by the official assembler. This option requires translation mode.
+Enable or disable V32DBG source records in assembly and IR dumps.
+The last flag wins. Debug emission defaults to off and is independent of
+optimization. Available DWARF line information provides function entry anchors
+and statement locations when instruction offsets can be verified.
+Use v32as \-g to generate the simulator's debug sidecar.
+These flags require translation mode.
 .TP
 .BI "\-\-dump-ir=" FILE
 Write one assembly-shaped V32 IR snapshot with compiler metadata to a new

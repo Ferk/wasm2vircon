@@ -5,12 +5,14 @@
 #include <binaryen-c.h>
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "wasm_dwarf.h"
+#include "wasm_offsets.h"
 
 /* Enables every Binaryen proposal while decoding so unsupported constructs can
  * reach the compiler-owned validator. Bulk memory is named explicitly because
@@ -135,6 +137,17 @@ static char *copy_string(const char *source) {
   return copy;
 }
 
+typedef struct ExpressionTag {
+  WasmExpr *expression;
+  WasmCodeSpan original_body;
+} ExpressionTag;
+
+typedef struct ExpressionTags {
+  ExpressionTag *items;
+  size_t count, capacity;
+  BinaryenIndex file;
+} ExpressionTags;
+
 /* Identifies a function while Binaryen expressions are converted. */
 typedef struct DecodeContext {
   size_t function_index;
@@ -142,6 +155,9 @@ typedef struct DecodeContext {
   const char *source_file;
   uint32_t source_line, source_column;
   const WasmModule *module;
+  ExpressionTags *tags;
+  BinaryenFunctionRef binaryen_function;
+  const WasmDwarfFunctionLocation *dwarf_function;
 } DecodeContext;
 
 /* Returns whether a Binaryen function name is useful beyond its numeric index.
@@ -218,6 +234,7 @@ static void free_expression(WasmExpr *expression) {
     free(expression->branch_targets[index]);
   free(expression->branch_targets);
   free(expression->signature_params);
+  free(expression->debug_file);
   free(expression->path);
   free(expression->name);
   free(expression);
@@ -307,6 +324,35 @@ static bool allocate_children(WasmExpr *expression, size_t count, Diagnostics *d
 
 static WasmExpr *convert_expression(BinaryenExpressionRef source, Diagnostics *diagnostics,
                                     const DecodeContext *context, const char *path);
+
+static WasmExpr *convert_expression_impl(BinaryenExpressionRef source, Diagnostics *diagnostics,
+                                         const DecodeContext *context, const char *path);
+
+static WasmExpr *convert_expression(BinaryenExpressionRef source, Diagnostics *diagnostics,
+                                    const DecodeContext *context, const char *path) {
+  WasmExpr *expression = convert_expression_impl(source, diagnostics, context, path);
+  ExpressionTags *tags = context->tags;
+  if (expression == NULL || tags == NULL || context->dwarf_function == NULL)
+    return expression;
+  if (tags->count == tags->capacity) {
+    size_t capacity = tags->capacity == 0 ? 128 : tags->capacity * 2;
+    ExpressionTag *items = capacity > tags->capacity && capacity <= SIZE_MAX / sizeof(*items)
+                               ? realloc(tags->items, capacity * sizeof(*items)) : NULL;
+    if (items == NULL) {
+      free_expression(expression);
+      diagnostics_error(diagnostics, "out of memory tagging Wasm expressions for debugging");
+      return NULL;
+    }
+    tags->items = items;
+    tags->capacity = capacity;
+  }
+  if (tags->count < INT32_MAX) {
+    tags->items[tags->count++] = (ExpressionTag){expression, context->dwarf_function->body};
+    BinaryenFunctionSetDebugLocation(context->binaryen_function, source, tags->file,
+                                     (BinaryenIndex)tags->count, 0);
+  }
+  return expression;
+}
 
 /* Builds a stable child path without requiring Wasm byte offsets or DWARF. */
 static WasmExpr *convert_child(BinaryenExpressionRef source, Diagnostics *diagnostics, const DecodeContext *context,
@@ -635,7 +681,7 @@ static const char *unsupported_expression_opcode(BinaryenExpressionId id) {
 }
 
 /* Converts one Binaryen expression recursively into a compiler-owned tree. */
-static WasmExpr *convert_expression(BinaryenExpressionRef source, Diagnostics *diagnostics,
+static WasmExpr *convert_expression_impl(BinaryenExpressionRef source, Diagnostics *diagnostics,
                                     const DecodeContext *context, const char *path) {
   BinaryenExpressionId id;
   WasmExpr *expression;
@@ -1466,6 +1512,17 @@ bool wasm_module_report_profile(const char *path, FILE *stream, Diagnostics *dia
       fprintf(stream, " source=%s:%u:%u", location->file, location->line, location->column);
     fputc('\n', stream);
   }
+  if (dwarf.row_count != 0) {
+    fputs("\nDWARF line rows (original code-section payload offsets):\n", stream);
+    for (size_t i = 0; i < dwarf.row_count; ++i) {
+      const WasmDwarfLineRow *row = &dwarf.rows[i];
+      if (row->end_sequence)
+        fprintf(stream, "  0x%08" PRIx32 " end_sequence\n", row->address);
+      else
+        fprintf(stream, "  0x%08" PRIx32 " %s:%" PRIu32 ":%" PRIu32 "\n",
+                row->address, row->file, row->line, row->column);
+    }
+  }
   fputs("\nBinaryen Wasm text (complete module; inspect this for every "
         "expression):\n",
         stream);
@@ -1917,15 +1974,203 @@ static BinaryenModuleRef normalize_binaryen_module(BinaryenModuleRef source, con
   return normalized;
 }
 
+/* Binaryen emits a one-line Wasm source map with base64 VLQ segments. */
+static bool read_map_delta(const char **cursor, int64_t *delta) {
+  static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  uint64_t value = 0;
+  for (unsigned shift = 0; shift <= 35; shift += 5) {
+    const char *digit = **cursor == '\0' ? NULL : strchr(digits, **cursor);
+    if (digit == NULL)
+      return false;
+    unsigned bits = (unsigned)(digit - digits);
+    ++*cursor;
+    value |= (uint64_t)(bits & 31) << shift;
+    if ((bits & 32) == 0) {
+      *delta = (value & 1) != 0 ? -(int64_t)(value >> 1) : (int64_t)(value >> 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+typedef struct WasmMapPosition {
+  int64_t offset, file, line, column;
+  bool has_source;
+} WasmMapPosition;
+
+static bool read_map_segment(const char **cursor, WasmMapPosition *position) {
+  int64_t delta;
+  if (!read_map_delta(cursor, &delta) || delta < 0 || delta > UINT32_MAX - position->offset)
+    return false;
+  position->offset += delta;
+  position->has_source = **cursor != ',' && **cursor != '"';
+  if (position->has_source) {
+    if (!read_map_delta(cursor, &delta))
+      return false;
+    position->file += delta;
+    if (!read_map_delta(cursor, &delta))
+      return false;
+    position->line += delta;
+    if (!read_map_delta(cursor, &delta))
+      return false;
+    position->column += delta;
+    if (position->file < 0 || position->file > UINT32_MAX ||
+        position->line < 0 || position->line > UINT32_MAX ||
+        position->column < 0 || position->column > UINT32_MAX)
+      return false;
+  }
+  if (**cursor == ',') {
+    ++*cursor;
+    return **cursor != '"';
+  }
+  return **cursor == '"';
+}
+
+static int compare_dwarf_addresses(const void *left, const void *right) {
+  const WasmDwarfLineRow *a = left, *b = right;
+  return (a->address > b->address) - (a->address < b->address);
+}
+
+/* A statement can start at an expression that emits no Vircon32 code.
+ * Carry its anchor through contiguous rows for the same file and line. */
+static void index_statement_rows(WasmDwarfInfo *dwarf) {
+  qsort(dwarf->rows, dwarf->row_count, sizeof(*dwarf->rows), compare_dwarf_addresses);
+  const WasmDwarfLineRow *statement = NULL;
+  for (size_t i = 0; i < dwarf->row_count; ++i) {
+    WasmDwarfLineRow *row = &dwarf->rows[i];
+    if (row->end_sequence || row->line == 0 ||
+        (i > 0 && dwarf->rows[i - 1].address == row->address) ||
+        (i + 1 < dwarf->row_count && dwarf->rows[i + 1].address == row->address))
+      statement = NULL;
+    else if (row->is_statement)
+      statement = row;
+    else if (statement != NULL &&
+             (row->sequence != statement->sequence || row->line != statement->line ||
+              strcmp(row->file, statement->file) != 0))
+      statement = NULL;
+    row->statement = statement;
+  }
+}
+
+static const WasmDwarfLineRow *statement_at(const WasmDwarfInfo *dwarf, uint32_t address, uint32_t body_start) {
+  size_t lo = 0, hi = dwarf->row_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (dwarf->rows[mid].address <= address)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo == 0)
+    return NULL;
+  const WasmDwarfLineRow *row = &dwarf->rows[lo - 1];
+  if (row->address != address && (lo == dwarf->row_count || dwarf->rows[lo].sequence != row->sequence))
+    return NULL;
+  const WasmDwarfLineRow *statement = row->statement;
+  return statement != NULL && statement->address >= body_start ? statement : NULL;
+}
+
+/* Ask Binaryen where it writes each tagged expression. Verify that the
+ * encoded body still represents the original instruction sequence before
+ * translating any offsets. Rewritten bodies keep their function anchors. */
+static bool map_expression_locations(BinaryenModuleRef source, const unsigned char *original,
+                                     WasmDwarfInfo *dwarf, const ExpressionTags *tags,
+                                     Diagnostics *diagnostics) {
+  if (tags->count == 0)
+    return true;
+  bool debug_info = BinaryenGetDebugInfo();
+  BinaryenSetDebugInfo(true);
+  BinaryenModuleAllocateAndWriteResult written = BinaryenModuleAllocateAndWrite(source, "wasm2vircon.map");
+  BinaryenSetDebugInfo(debug_info);
+
+  size_t code_offset = 0, span_count = 0, span_index = 0;
+  WasmCodeSpan *spans = NULL;
+  const unsigned char *encoded = written.binary;
+  const char *key = "\"mappings\":";
+  const char *cursor = written.sourceMap == NULL ? NULL : strstr(written.sourceMap, key);
+  bool success = true;
+  if (cursor == NULL || encoded == NULL)
+    goto done;
+  cursor += strlen(key);
+  while (isspace((unsigned char)*cursor))
+    ++cursor;
+  if (*cursor++ != '"')
+    goto done;
+  if (!wasm_read_code_spans(encoded, written.binaryBytes, &code_offset, &spans, &span_count, diagnostics)) {
+    success = false;
+    goto done;
+  }
+
+  index_statement_rows(dwarf);
+  WasmMapPosition next = {0};
+  if (!read_map_segment(&cursor, &next))
+    goto done;
+  int64_t previous_offset = -1;
+  size_t previous_span = SIZE_MAX;
+  uint32_t previous_original = UINT32_MAX;
+  bool matching_body = false;
+  WasmOffsetMatch body_offsets;
+  bool more = true;
+  while (more) {
+    WasmMapPosition current = next;
+    more = *cursor != '"';
+    if (more && !read_map_segment(&cursor, &next))
+      break;
+    bool unique = current.offset != previous_offset && (!more || current.offset != next.offset);
+    previous_offset = current.offset;
+    if (!unique || !current.has_source || current.file != tags->file || current.column != 0 ||
+        (uint64_t)current.line >= tags->count || (uint64_t)current.offset < code_offset)
+      continue;
+
+    size_t offset = (size_t)current.offset - code_offset;
+    while (span_index < span_count && offset >= spans[span_index].end)
+      ++span_index;
+    if (span_index == span_count || offset < spans[span_index].start)
+      continue;
+    const ExpressionTag *tag = &tags->items[current.line];
+    WasmCodeSpan original_body = tag->original_body;
+    WasmCodeSpan span = spans[span_index];
+    if (previous_span != span_index || previous_original != original_body.start) {
+      previous_span = span_index;
+      previous_original = original_body.start;
+      matching_body = wasm_match_code_offsets(&body_offsets,
+          original + dwarf->code_offset + original_body.start, original_body.end - original_body.start,
+          encoded + code_offset + span.start, span.end - span.start);
+    }
+    size_t original_offset;
+    if (!matching_body || !wasm_original_code_offset(&body_offsets, offset - span.start, &original_offset))
+      continue;
+    uint32_t address = original_body.start + (uint32_t)original_offset;
+    const WasmDwarfLineRow *row = statement_at(dwarf, address, original_body.start);
+    WasmExpr *expression = tag->expression;
+    if (row == NULL || expression->debug_file != NULL)
+      continue;
+    expression->debug_file = copy_string(row->file);
+    if (expression->debug_file == NULL) {
+      diagnostics_error(diagnostics, "out of memory retaining a Wasm source location");
+      success = false;
+      goto done;
+    }
+    expression->debug_line = row->line;
+    expression->debug_column = row->column;
+  }
+done:
+  free(spans);
+  free(written.binary);
+  free(written.sourceMap);
+  return success;
+}
+
 /* Loads, validates, and converts one Wasm module through the Binaryen C API. */
-bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, WasmModule *module,
-                      Diagnostics *diagnostics) {
+bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, bool emit_debug,
+                      WasmModule *module, Diagnostics *diagnostics) {
   char *contents = NULL, *filtered = NULL;
   size_t size = 0, filtered_size = 0;
   BinaryenModuleRef source = NULL;
   BinaryenIndex index;
   WasmBinaryMetadata metadata;
   WasmDwarfInfo dwarf = {0};
+  ExpressionTags tags = {0};
   size_t defined_index = 0;
   bool normalized_input = false;
   memset(module, 0, sizeof(*module));
@@ -1944,7 +2189,10 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     return false;
   }
   free(filtered);
-  free(contents);
+  if (!emit_debug || dwarf.row_count == 0) {
+    free(contents);
+    contents = NULL;
+  }
   if (source == NULL || !BinaryenModuleValidate(source)) {
     diagnostics_error(diagnostics,
                       "Binaryen could not load '%s' as valid Wasm before VirconWasm validation; bulk memory "
@@ -1954,12 +2202,13 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     if (source)
       BinaryenModuleDispose(source);
     wasm_dwarf_dispose(&dwarf);
+    free(contents);
     return false;
   }
   if (!bind_dwarf_function_names(source, &dwarf, diagnostics))
     goto fail;
   if (dwarf.line_table_present && !dwarf.line_table_supported)
-    diagnostics_note(diagnostics, "input DWARF was safely ignored for source mapping: %s; translation continues",
+    diagnostics_note(diagnostics, "[debug-info] input DWARF was safely ignored for source mapping: %s; translation continues",
                      dwarf.line_error != NULL ? dwarf.line_error : "unsupported line-table encoding");
   if (optimization != WASM_INPUT_NONE &&
       (optimization != WASM_INPUT_CLEANUP || needs_binaryen_normalization(source, entry_name))) {
@@ -1968,6 +2217,7 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
         normalize_binaryen_module(source, entry_name, &metadata, &normalized_metadata, optimization, diagnostics);
     BinaryenModuleDispose(source);
     if (normalized == NULL) {
+      free(contents);
       wasm_dwarf_dispose(&dwarf);
       return false;
     }
@@ -1997,6 +2247,8 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     if (!module->exports[index].name || !module->exports[index].value)
       goto fail;
   }
+  if (contents != NULL)
+    tags.file = BinaryenModuleAddDebugInfoFileName(source, "wasm2vircon-expression");
   module->function_count = BinaryenGetNumFunctions(source);
   module->functions = calloc(module->function_count, sizeof(*module->functions));
   if (module->function_count != 0 && module->functions == NULL)
@@ -2034,6 +2286,9 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     context.source_line = out->source_line;
     context.source_column = out->source_column;
     context.module = module;
+    context.tags = contents != NULL ? &tags : NULL;
+    context.binaryen_function = function;
+    context.dwarf_function = source_location;
     if (!convert_tuple_type(BinaryenFunctionGetParams(function), &out->params, &out->param_count, diagnostics,
                             &context))
       goto fail;
@@ -2068,10 +2323,16 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
   }
   if (!read_data_segments(source, module, metadata.active_data_offsets_are_i32_const, diagnostics))
     goto fail;
+  if (!map_expression_locations(source, (const unsigned char *)contents, &dwarf, &tags, diagnostics))
+    goto fail;
   BinaryenModuleDispose(source);
+  free(contents);
+  free(tags.items);
   wasm_dwarf_dispose(&dwarf);
   return true;
 fail:
+  free(contents);
+  free(tags.items);
   if (source)
     BinaryenModuleDispose(source);
   wasm_dwarf_dispose(&dwarf);

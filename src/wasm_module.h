@@ -154,9 +154,12 @@ typedef enum WasmBinaryOp {
 /* One decoded expression with frontend-only diagnostics and child ownership. */
 typedef struct WasmExpr {
   WasmExprKind kind;
-  /* Frontend-only source identity used in diagnostics, not by V32 IR. */
+  /* Frontend-only expression identity for diagnostics. */
   const char *opcode;
   char *path;
+  /* Verified DWARF statement, if this expression starts one. */
+  char *debug_file;
+  uint32_t debug_line, debug_column;
   char *name;
   /* Case target labels for br_table; name stores its required default label. */
   char **branch_targets;
@@ -259,8 +262,8 @@ typedef enum WasmInputOptimization {
   WASM_INPUT_CSE
 } WasmInputOptimization;
 /* Decodes a Wasm file after the selected in-process normalization profile. */
-bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, WasmModule *module,
-                      Diagnostics *diagnostics);
+bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, bool emit_debug,
+                      WasmModule *module, Diagnostics *diagnostics);
 /* Resolves a decoded global by its module-internal name. */
 const WasmGlobal *wasm_module_find_global(const WasmModule *module, const char *name);
 /* Writes a Binaryen-decoded module inventory and complete printed Wasm text. */

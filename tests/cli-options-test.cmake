@@ -20,7 +20,7 @@ foreach(flag IN ITEMS --help -h)
   invoke(0 "${flag}")
   foreach(fragment IN ITEMS "Input and output:" "Inspection:" "Optimization:" "Information:"
       "--entry" "--output" "--validate-only" "--report-profile" "--input-optimization"
-      "--skip-input-optimization" "--optimization-remarks" "--help" "--version")
+      "--skip-input-optimization" "--optimization-remarks" "-g, -g0" "--help" "--version")
     string(FIND "${output}" "${fragment}" found)
     if(found EQUAL -1)
       message(FATAL_ERROR "help is missing ${fragment}")
@@ -100,6 +100,8 @@ if(NOT status EQUAL 0 OR NOT output STREQUAL "" OR NOT messages MATCHES "${actua
   message(FATAL_ERROR "unexpected text stats streams: ${output}${messages}")
 endif()
 invoke(2 --validate-only "${input}" --stats=json)
+invoke(2 --validate-only "${input}" -g)
+invoke(2 --report-profile "${input}" -g0)
 
 invoke(0 --list-passes -fscalar-allocation -O0)
 if(NOT output MATCHES "scalar-allocation +-O2 +on" OR NOT output MATCHES "loop-versioning +-O2 +off")

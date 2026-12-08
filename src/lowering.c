@@ -11,6 +11,7 @@
 
 #include "lowering.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -241,6 +242,11 @@ static char *format_text(const char *format, ...) {
   return text;
 }
 /* Formats one selected target operation and decodes it into structured V32 IR. */
+static bool debug_location_encodable(const char *file, uint32_t line) {
+  return file != NULL && (unsigned char)file[0] > ' ' &&
+         strpbrk(file, ",\r\n") == NULL && line != 0 && line <= INT_MAX;
+}
+
 static bool emit(Context *context, const char *format, ...) {
   va_list args;
   char buffer[256];
@@ -260,6 +266,13 @@ static bool emit(Context *context, const char *format, ...) {
     return false;
   bool linear_operation = false;
   if (context->current_expression != NULL) {
+    const WasmExpr *expression = context->current_expression;
+    if (debug_location_encodable(expression->debug_file, expression->debug_line)) {
+      VirconIrNode *node = &context->program->nodes[context->program->count - 1];
+      node->debug_file = expression->debug_file;
+      node->debug_line = expression->debug_line;
+      node->debug_column = expression->debug_column;
+    }
     switch (context->current_expression->kind) {
     case WASM_EXPR_LOAD:
     case WASM_EXPR_STORE:
@@ -6173,11 +6186,16 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
            function_index(validated->module, function));
   if (!emit_label(&context, label))
     goto done;
-  VirconIrNode *entry_node = &program->nodes[program->count - 1];
-  entry_node->is_wasm_function = true;
-  entry_node->source_file = function->source_file;
-  entry_node->source_line = function->source_line;
-  entry_node->source_column = function->source_column;
+  if (options != NULL && options->emit_debug) {
+    VirconIrNode *entry = &program->nodes[program->count - 1];
+    entry->debug_function_entry = true;
+    if (debug_location_encodable(function->source_file, function->source_line)) {
+      entry->debug_file = function->source_file;
+      entry->debug_line = function->source_line;
+      entry->debug_column = function->source_column;
+    } else if (function->source_file != NULL)
+      diagnostics_note(diagnostics, "[debug-info] source location for %s cannot be encoded in V32DBG", label);
+  }
   if (!emit(&context, "  push BP") || !emit(&context, "  mov BP, SP") ||
       !emit(&context, "  isub SP, %zu", frame_slots) || !initialize_function_locals(&context, local_words))
     goto done;
@@ -6196,7 +6214,11 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   }
   release(&context, result);
   if (!emit_label(&context, context.return_label) || !emit(&context, "  mov SP, BP") || !emit(&context, "  pop BP") ||
-      !emit(&context, "  ret") || !emit_jump_tables(&context))
+      !emit(&context, "  ret"))
+    goto done;
+  if (options != NULL && options->emit_debug)
+    program->nodes[program->count - 1].debug_function_end = true;
+  if (!emit_jump_tables(&context))
     goto done;
   if (context.optimization_remarks && (context.direct_conditions != 0 || context.safe_conversions != 0))
     diagnostics_note(diagnostics, "optimization: function '%s': direct-condition rewrites=%zu, safe CFI conversions=%zu",

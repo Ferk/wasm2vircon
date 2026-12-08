@@ -864,6 +864,7 @@ static size_t instruction_arity(VirconIrOpcode opcode) {
 bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnostics *diagnostics) {
   size_t label_count = 0, index = 0;
   const char *problem;
+  bool debug_function_open = false;
   IrLabelEntry *labels = calloc(program->count ? program->count : 1, sizeof(*labels));
   if (labels == NULL) {
     diagnostics_error(diagnostics, "out of memory checking IR after %s", stage);
@@ -890,6 +891,21 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
   for (index = 0; index < program->count; ++index) {
     const VirconIrNode *node = &program->nodes[index];
     size_t target;
+    if ((node->debug_function_entry &&
+         (debug_function_open || node->kind != VIRCON_IR_NODE_LABEL || strncmp(node->name, "__", 2) != 0)) ||
+        (node->debug_function_end &&
+         (!debug_function_open || node->kind != VIRCON_IR_NODE_INSTRUCTION || node->opcode != VIRCON_IR_OPCODE_RET)) ||
+        (node->debug_file != NULL &&
+         ((!node->debug_function_entry && (!debug_function_open || node->kind != VIRCON_IR_NODE_INSTRUCTION)) ||
+          node->debug_line == 0)) ||
+        (node->debug_file == NULL && (node->debug_line != 0 || node->debug_column != 0))) {
+      problem = "invalid debug function metadata";
+      goto invalid;
+    }
+    if (node->debug_function_entry)
+      debug_function_open = true;
+    if (node->debug_function_end)
+      debug_function_open = false;
     if (node->kind == VIRCON_IR_NODE_LABEL)
       continue;
     if (node->kind == VIRCON_IR_NODE_POINTER) {
@@ -927,6 +943,10 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
         goto invalid;
       }
     }
+  }
+  if (debug_function_open) {
+    problem = "unterminated debug function";
+    goto invalid;
   }
   free(labels);
   return true;

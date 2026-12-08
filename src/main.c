@@ -98,8 +98,13 @@ static bool inspect_ir(IrInspection *inspection, const VirconIrProgram *program,
       if (!vircon_ir_append_instruction(snapshot, node->opcode, node->operands, node->operand_count,
                                          node->comment, diagnostics))
         return false;
-      snapshot->nodes[i].frame_zero_words = node->frame_zero_words;
     }
+    snapshot->nodes[i].frame_zero_words = node->frame_zero_words;
+    snapshot->nodes[i].debug_file = node->debug_file;
+    snapshot->nodes[i].debug_line = node->debug_line;
+    snapshot->nodes[i].debug_column = node->debug_column;
+    snapshot->nodes[i].debug_function_entry = node->debug_function_entry;
+    snapshot->nodes[i].debug_function_end = node->debug_function_end;
   }
   return true;
 }
@@ -220,12 +225,12 @@ static void print_usage(FILE *stream) {
           "      --                     Treat remaining arguments as filenames.\n"
           "\n"
           "Inspection:\n"
-          "  -g, -g0                    Enable or disable function debug records.\n"
           "      --validate-only        Validate without writing assembly.\n"
           "      --report-profile       Print module inventory, DWARF summary and Wasm;\n"
           "                             does not imply VirconWasm compatibility.\n"
           "      --dump-ir=FILE         Write an IR snapshot to a new file.\n"
           "      --dump-after=PASS      Select a snapshot stage (default: final).\n"
+          "  -g, -g0                    Toggle source debug records (default: -g0).\n"
           "      --check-ir             Check IR after lowering and backend passes.\n"
           "\n"
           "Optimization:\n"
@@ -292,10 +297,10 @@ int main(int argc, char **argv) {
   WasmInputOptimization input_optimization = WASM_INPUT_CLEANUP;
   const char *input_optimization_name = "cleanup";
   LoweringOptions lowering_options = {0};
+  bool debug_option_given = false;
   bool validate_only = false;
   bool report_profile = false;
   bool verbose = false;
-  bool debug = false, debug_given = false;
   bool list_passes = false, backend_options_given = false;
   bool dump_stage_given = false;
   IrInspection inspection = {.stage = IR_FINAL};
@@ -399,8 +404,8 @@ int main(int argc, char **argv) {
       continue;
     }
     if (strcmp(argv[index], "-g") == 0 || strcmp(argv[index], "-g0") == 0) {
-      debug = strcmp(argv[index], "-g") == 0;
-      debug_given = true;
+      debug_option_given = true;
+      lowering_options.emit_debug = strcmp(argv[index], "-g") == 0;
       continue;
     }
     if (strcmp(argv[index], "--check-ir") == 0) {
@@ -531,12 +536,12 @@ int main(int argc, char **argv) {
     diagnostics_error(&diagnostics, "backend optimization options require translation mode");
     goto done;
   }
-  if (dump_stage_given && inspection.path == NULL) {
-    diagnostics_error(&diagnostics, "--dump-after requires --dump-ir=FILE");
+  if ((validate_only || report_profile) && debug_option_given) {
+    diagnostics_error(&diagnostics, "-g and -g0 require translation mode");
     goto done;
   }
-  if ((validate_only || report_profile) && debug_given) {
-    diagnostics_error(&diagnostics, "-g and -g0 require translation mode");
+  if (dump_stage_given && inspection.path == NULL) {
+    diagnostics_error(&diagnostics, "--dump-after requires --dump-ir=FILE");
     goto done;
   }
   if ((validate_only || report_profile) && (inspection.path != NULL || inspection.check)) {
@@ -575,7 +580,8 @@ int main(int argc, char **argv) {
                      validate_only ? "validating" : "translating", input_path, entry_name, input_optimization_name);
   if (stats_format != STATS_NONE)
     stats.times_ms[0] = cpu_time_ms();
-  if (!wasm_module_load(input_path, entry_name, input_optimization, &module, &diagnostics)) {
+  if (!wasm_module_load(input_path, entry_name, input_optimization, lowering_options.emit_debug,
+                        &module, &diagnostics)) {
     goto done;
   }
   if (!wasm_module_legalize_linker_artifacts(&module, &diagnostics)) {
@@ -605,6 +611,15 @@ int main(int argc, char **argv) {
   }
   if (!lower_module_to_vircon_ir(&validated, &program, &lowering_options, &diagnostics))
     goto done;
+  if (lowering_options.emit_debug) {
+    size_t mapped = 0;
+    for (size_t i = 0; i < program.count; ++i)
+      if (program.nodes[i].debug_file != NULL)
+        ++mapped;
+    if (mapped == 0)
+      diagnostics_note(&diagnostics, "[debug-info] no usable DWARF locations for reachable functions; "
+                       "emitting function symbols only");
+  }
   if (!inspect_ir(&inspection, &program, IR_LOWERING, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE) {
@@ -640,7 +655,7 @@ int main(int argc, char **argv) {
   }
   if (verbose)
     diagnostics_note(&diagnostics, "writing assembly to '%s'", output_path);
-  if (!emit_vircon_assembly(&program, output_path, debug, &diagnostics))
+  if (!emit_vircon_assembly(&program, output_path, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE)
     stats.times_ms[4] = cpu_time_ms();

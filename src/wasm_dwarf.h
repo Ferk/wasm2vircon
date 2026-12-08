@@ -15,14 +15,32 @@
 
 #include "diagnostics.h"
 
+/* Half-open function body range relative to the code-section payload. */
+typedef struct WasmCodeSpan {
+  uint32_t start, end;
+} WasmCodeSpan;
+
+bool wasm_read_code_spans(const unsigned char *bytes, size_t size, size_t *code_offset,
+                          WasmCodeSpan **spans, size_t *span_count, Diagnostics *diagnostics);
+
 /* Best source location found for one original defined-function ordinal. */
 typedef struct WasmDwarfFunctionLocation {
   size_t defined_function_index;
+  WasmCodeSpan body;
   char *function_name;
   char *file;
   uint32_t line;
   uint32_t column;
 } WasmDwarfFunctionLocation;
+
+/* DWARF line-program row with an address relative to the Wasm code payload. */
+typedef struct WasmDwarfLineRow {
+  uint32_t address, line, column;
+  char *file;
+  bool end_sequence, is_statement;
+  size_t sequence;
+  const struct WasmDwarfLineRow *statement;
+} WasmDwarfLineRow;
 
 /* DWARF metadata retained outside Binaryen-owned module state. */
 typedef struct WasmDwarfInfo {
@@ -35,6 +53,9 @@ typedef struct WasmDwarfInfo {
   size_t section_count;
   WasmDwarfFunctionLocation *functions;
   size_t function_count;
+  WasmDwarfLineRow *rows;
+  size_t row_count;
+  size_t code_offset;
 } WasmDwarfInfo;
 
 /* Builds a byte-for-byte core/custom module view with DWARF sections omitted. */

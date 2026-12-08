@@ -156,6 +156,7 @@ add_executable(wasm2vircon
   src/diagnostics.c
   src/wasm_module.c
   src/wasm_dwarf.c
+  src/wasm_offsets.c
   src/legalize.c
   src/validator.c
   src/vircon_ir.c
@@ -244,7 +245,15 @@ if(BUILD_TESTING)
   wasm2vircon_enable_warnings(wasm2vircon-dwarf-fixture)
 
   find_program(WASM_AS_EXECUTABLE wasm-as REQUIRED)
+  find_program(CLANG_EXECUTABLE clang REQUIRED)
+  find_program(WASM_LD_EXECUTABLE wasm-ld REQUIRED)
   find_program(VIRCON_ASSEMBLE_EXECUTABLE NAMES assemble v32as REQUIRED)
+  find_program(VIRCON_PACKROM_EXECUTABLE packrom REQUIRED)
+  find_program(WASM2VIRCON_V32AS_EXECUTABLE v32as)
+  set(WASM2VIRCON_V32SIM_EXECUTABLE "" CACHE FILEPATH
+    "Path to an externally built v32sim executable for optional execution tests")
+  set(WASM2VIRCON_V32SIM_BIOS "" CACHE FILEPATH
+    "Path to an installed Vircon32 BIOS .v32 for optional execution tests")
 
   add_test(NAME wasm2vircon-cli-options
     COMMAND ${CMAKE_COMMAND}
@@ -270,6 +279,12 @@ if(BUILD_TESTING)
       -DTOOL=$<TARGET_FILE:wasm2vircon>
       -DWASM_AS=${WASM_AS_EXECUTABLE}
       -DASSEMBLE=${VIRCON_ASSEMBLE_EXECUTABLE}
+      -DV32AS=${WASM2VIRCON_V32AS_EXECUTABLE}
+      -DPACKROM=${VIRCON_PACKROM_EXECUTABLE}
+      -DV32SIM=${WASM2VIRCON_V32SIM_EXECUTABLE}
+      -DV32SIM_BIOS=${WASM2VIRCON_V32SIM_BIOS}
+      -DCLANG=${CLANG_EXECUTABLE}
+      -DWASM_LD=${WASM_LD_EXECUTABLE}
       -DFIXTURE_GENERATOR=$<TARGET_FILE:wasm2vircon-dwarf-fixture>
       -DTESTS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/dwarf-input-test.cmake
@@ -336,13 +351,10 @@ if(BUILD_TESTING)
     endif()
   endforeach()
 
-  find_program(CLANG_EXECUTABLE clang REQUIRED)
   set(WASM2VIRCON_CXX_COMPILER "" CACHE FILEPATH
     "WASI-capable clang++ used for optional official-libc++ integration tests")
   set(WASM2VIRCON_CXX_SYSROOT "" CACHE PATH
     "Optional WASI sysroot passed to the C++ integration compiler")
-  find_program(WASM_LD_EXECUTABLE wasm-ld REQUIRED)
-  find_program(VIRCON_PACKROM_EXECUTABLE packrom REQUIRED)
   find_program(VIRCON_PNG2VIRCON_EXECUTABLE png2vircon REQUIRED)
   find_program(VIRCON_WAV2VIRCON_EXECUTABLE wav2vircon REQUIRED)
   find_program(VIRCON_TILED2VIRCON_EXECUTABLE tiled2vircon REQUIRED)
@@ -379,10 +391,6 @@ if(BUILD_TESTING)
     endif()
   endforeach()
 
-  set(WASM2VIRCON_V32SIM_EXECUTABLE "" CACHE FILEPATH
-    "Path to an externally built v32sim executable for optional execution tests")
-  set(WASM2VIRCON_V32SIM_BIOS "" CACHE FILEPATH
-    "Path to an installed Vircon32 BIOS .v32 for optional execution tests")
   if(WASM2VIRCON_V32SIM_EXECUTABLE AND WASM2VIRCON_V32SIM_BIOS)
     foreach(metadata_file IN LISTS rom_case_metadata)
       get_filename_component(case_directory "${metadata_file}" DIRECTORY)

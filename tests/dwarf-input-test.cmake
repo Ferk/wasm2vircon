@@ -53,29 +53,6 @@ if(NOT result EQUAL 0)
   message(FATAL_ERROR "DWARF fixture assembly failed: ${error}")
 endif()
 
-execute_process(COMMAND "${TOOL}" "${work}/debug.wasm" -g --check-ir -o "${work}/marked.asm"
-  RESULT_VARIABLE result ERROR_VARIABLE error)
-if(NOT result EQUAL 0)
-  message(FATAL_ERROR "debug marker emission failed: ${error}")
-endif()
-file(READ "${work}/marked.asm" marked)
-foreach(fragment IN ITEMS ";@lang wasm" ";@src -" "__function_wasm_" ";@src fixture.zig:37")
-  string(FIND "${marked}" "${fragment}" found)
-  if(found EQUAL -1)
-    message(FATAL_ERROR "missing debug marker: ${fragment}")
-  endif()
-endforeach()
-execute_process(COMMAND "${ASSEMBLE}" -o "${work}/marked.vbin" "${work}/marked.asm"
-  RESULT_VARIABLE result ERROR_VARIABLE error)
-if(NOT result EQUAL 0)
-  message(FATAL_ERROR "marked assembly failed: ${error}")
-endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${work}/debug.vbin" "${work}/marked.vbin"
-  RESULT_VARIABLE result)
-if(NOT result EQUAL 0)
-  message(FATAL_ERROR "debug records changed assembled program bytes")
-endif()
-
 # The inspection report exposes sections and the recovered function source.
 execute_process(COMMAND "${TOOL}" --report-profile "${work}/debug.wasm"
   RESULT_VARIABLE result OUTPUT_VARIABLE profile ERROR_VARIABLE error)
@@ -85,12 +62,137 @@ endif()
 foreach(fragment IN ITEMS
     "DWARF: 3 custom sections filtered before Binaryen"
     ".debug_info .debug_line reloc..debug_line"
-    "source=fixture.zig:37:0")
+    "source=fixture.zig:37:0"
+    "0x00000003 fixture.zig:37:0"
+    "0x00000008 fixture.zig:38:0"
+    "0x00000012 fixture.zig:42:0")
   string(FIND "${profile}" "${fragment}" found)
   if(found EQUAL -1)
     message(FATAL_ERROR "DWARF profile report is missing: ${fragment}")
   endif()
 endforeach()
+
+function(run_checked)
+  execute_process(COMMAND ${ARGV} RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "${ARGV} failed (${result}):\n${output}${error}")
+  endif()
+endfunction()
+
+function(run_debug_simulator marked commands)
+  get_filename_component(binary_name "${marked}.vbin" NAME)
+  file(WRITE "${marked}.xml"
+    "<rom-definition version=\"1.0\"><rom type=\"cartridge\" title=\"DWARF Test\" version=\"1.0\"/><binary path=\"${binary_name}\"/><textures/><sounds/></rom-definition>\n")
+  run_checked("${PACKROM}" -o "${marked}.v32" "${marked}.xml")
+  file(WRITE "${marked}.commands" "${commands}")
+  execute_process(COMMAND "${V32SIM}" --batch --errorcheck --exit-status --fast
+    --cart-c-debug "${marked}.vbin.debug" --fixed-clock --seed=1 --max-frames=120
+    --biosfile "${V32SIM_BIOS}" --entry-point 0x10000004 "${marked}.v32"
+    INPUT_FILE "${marked}.commands" TIMEOUT 20
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  string(APPEND output "${error}")
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "v32sim failed (${result}):\n${output}")
+  endif()
+  set(output "${output}" PARENT_SCOPE)
+endfunction()
+
+# Both backend presets and input normalization preserve the verified statement rows.
+foreach(level IN ITEMS 0 2)
+  set(marked "${work}/marked-O${level}")
+  set(unmarked "${work}/unmarked-O${level}")
+  run_checked("${TOOL}" -g0 "-O${level}" -g --input-optimization=locals --check-ir
+    "--dump-ir=${marked}.ir" --dump-after=lowering "${work}/debug.wasm" -o "${marked}.asm")
+  run_checked("${TOOL}" -g "-O${level}" -g0 --input-optimization=locals "${work}/debug.wasm" -o "${unmarked}.asm")
+  foreach(file IN ITEMS "${marked}.asm" "${marked}.ir")
+    file(READ "${file}" assembly)
+    foreach(fragment IN ITEMS ";@lang wasm" ";@src -" ";@src fixture.zig:37:0"
+        "__function_wasm_0:" ";@fn __function_wasm_0"
+        ";@src fixture.zig:38:0" ";@src fixture.zig:42:0" "__function_wasm_1:")
+      string(FIND "${assembly}" "${fragment}" found)
+      if(found EQUAL -1)
+        message(FATAL_ERROR "${file} is missing: ${fragment}")
+      endif()
+    endforeach()
+  endforeach()
+  file(READ "${unmarked}.asm" assembly)
+  if(assembly MATCHES ";@" OR assembly MATCHES "__function_wasm_")
+    message(FATAL_ERROR "-g0 left debug records in ${unmarked}.asm")
+  endif()
+  run_checked("${ASSEMBLE}" -o "${marked}.official.vbin" "${marked}.asm")
+  run_checked("${ASSEMBLE}" -o "${unmarked}.vbin" "${unmarked}.asm")
+  run_checked("${CMAKE_COMMAND}" -E compare_files "${marked}.official.vbin" "${unmarked}.vbin")
+  if(V32AS)
+    run_checked("${V32AS}" -g -o "${marked}.vbin" "${marked}.asm")
+    run_checked("${CMAKE_COMMAND}" -E compare_files "${marked}.vbin" "${unmarked}.vbin")
+    file(READ "${marked}.vbin.debug" sidecar)
+    if(NOT sidecar MATCHES "0x20000000,-,0" OR NOT sidecar MATCHES "fixture.zig,37,wasm_0" OR
+        NOT sidecar MATCHES "fixture.zig,38,wasm_0")
+      message(FATAL_ERROR "unexpected V32DBG sidecar:\n${sidecar}")
+    endif()
+    if(V32SIM AND V32SIM_BIOS AND PACKROM)
+      run_debug_simulator("${marked}" "break fixture.zig:37\ncontinue\nset mode = src\nstep\nstep\nbt\nquit\n")
+      if(NOT output MATCHES "triggered on .*fixture.zig:37" OR
+          NOT output MATCHES "\\[step\\] fixture.zig:38[^\n]*\n\\[step\\] fixture.zig:42" OR
+          NOT output MATCHES "#0 +wasm_1" OR NOT output MATCHES "#1 +wasm_0")
+        message(FATAL_ERROR "v32sim did not step within the caller and into the callee:\n${output}")
+      endif()
+    endif()
+  endif()
+endforeach()
+
+# Linked Clang output uses padded immediates for the call and static data accesses.
+if(CLANG AND WASM_LD)
+  run_checked("${CLANG}" --target=wasm32 -gdwarf-4 -O0 -c
+    "${TESTS_DIR}/dwarf/clang-stepping.c" -o "${work}/clang-stepping.o")
+  run_checked("${WASM_LD}" --no-entry --export=debug_entry
+    -o "${work}/clang-stepping.wasm" "${work}/clang-stepping.o")
+  file(READ "${work}/clang-stepping.wasm" linked HEX)
+  if(NOT linked MATCHES "10[89abcdef][0-9a-f]80808000")
+    message(FATAL_ERROR "linked Clang fixture lacks a padded call immediate")
+  endif()
+  foreach(level IN ITEMS 0 2)
+    set(marked "${work}/clang-O${level}")
+    run_checked("${TOOL}" -g "-O${level}" --check-ir --entry debug_entry
+      "${work}/clang-stepping.wasm" -o "${marked}.asm")
+    file(READ "${marked}.asm" assembly)
+    foreach(line IN ITEMS 8 9 10)
+      if(NOT assembly MATCHES ";@src [^\n]*clang-stepping[.]c:${line}:")
+        message(FATAL_ERROR "${marked}.asm is missing Clang's statement at line ${line}")
+      endif()
+    endforeach()
+    if(V32AS AND V32SIM AND V32SIM_BIOS AND PACKROM)
+      run_checked("${V32AS}" -g -o "${marked}.vbin" "${marked}.asm")
+      run_debug_simulator("${marked}" "break clang-stepping.c:8\ncontinue\nset mode = src\nnext\nnext\nbt\nquit\n")
+      if(NOT output MATCHES "triggered on .*clang-stepping[.]c:8" OR
+          NOT output MATCHES "clang-stepping[.]c:9[^\n]*wasm_0" OR
+          NOT output MATCHES "clang-stepping[.]c:10[^\n]*wasm_0")
+        message(FATAL_ERROR "v32sim did not step across the Clang caller's statements:\n${output}")
+      endif()
+    endif()
+  endforeach()
+endif()
+
+# CSE removes the add of zero in main. Only the unchanged worker keeps its mapping.
+run_checked("${TOOL}" -g --input-optimization=cse "${work}/debug.wasm" -o "${work}/after-cse.asm")
+file(READ "${work}/after-cse.asm" after)
+if(after MATCHES ";@src fixture.zig:38" OR NOT after MATCHES ";@src fixture.zig:37" OR
+    NOT after MATCHES ";@src fixture.zig:42")
+  message(FATAL_ERROR "rewritten function did not fall back to its DWARF anchor")
+endif()
+
+execute_process(COMMAND "${TOOL}" -g "${work}/plain.wasm" -o "${work}/stripped.asm"
+  RESULT_VARIABLE result ERROR_VARIABLE error)
+if(NOT result EQUAL 0 OR NOT error MATCHES "\\[debug-info\\].*no usable DWARF locations")
+  message(FATAL_ERROR "stripped debug output is missing the fallback diagnostic:\n${error}")
+endif()
+
+run_checked("${FIXTURE_GENERATOR}" "${work}/plain.wasm" "${work}/unknown-version.wasm" unsupported-version)
+execute_process(COMMAND "${TOOL}" -g "${work}/unknown-version.wasm" -o "${work}/unknown-version.asm"
+  RESULT_VARIABLE result ERROR_VARIABLE error)
+if(NOT result EQUAL 0 OR NOT error MATCHES "\\[debug-info\\].*only DWARF v2-v4 line tables")
+  message(FATAL_ERROR "unsupported DWARF is missing the fallback diagnostic:\n${error}")
+endif()
 
 # Unsupported VirconWasm operations include best-available source identity.
 execute_process(COMMAND "${WASM_AS}" "${TESTS_DIR}/dwarf/unsupported.wat" --debuginfo

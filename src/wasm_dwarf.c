@@ -18,21 +18,6 @@ typedef struct DwarfFile {
   char *path;
 } DwarfFile;
 
-/* One emitted DWARF line-program row. */
-typedef struct DwarfRow {
-  uint32_t address;
-  uint32_t line;
-  uint32_t column;
-  char *file;
-  bool end_sequence;
-} DwarfRow;
-
-/* One original Wasm function-body address span. */
-typedef struct FunctionSpan {
-  uint32_t start;
-  uint32_t end;
-} FunctionSpan;
-
 /* Copies a nullable string into owned storage. */
 static char *copy_string(const char *source) {
   size_t size;
@@ -222,15 +207,19 @@ fail:
 }
 
 /* Appends one line row using a stable copy of its current file path. */
-static bool append_row(DwarfRow **rows, size_t *count, uint32_t address, uint32_t line, uint32_t column,
-                       uint32_t file, const DwarfFile *files, size_t file_count, bool end_sequence) {
-  DwarfRow *grown;
+static bool append_row(WasmDwarfLineRow **rows, size_t *count, uint32_t address, uint32_t line, uint32_t column,
+                       uint32_t file, const DwarfFile *files, size_t file_count, bool end_sequence, bool is_statement, size_t sequence) {
+  WasmDwarfLineRow *grown;
   char *path;
   if (file == 0 || file > file_count)
     return true;
+  if (*count == SIZE_MAX / sizeof(**rows))
+    return false;
   path = copy_string(files[file - 1].path);
+  if (path == NULL)
+    return false;
   grown = realloc(*rows, (*count + 1) * sizeof(*grown));
-  if (path == NULL || grown == NULL) {
+  if (grown == NULL) {
     free(path);
     return false;
   }
@@ -240,12 +229,15 @@ static bool append_row(DwarfRow **rows, size_t *count, uint32_t address, uint32_
   (*rows)[*count].column = column;
   (*rows)[*count].file = path;
   (*rows)[*count].end_sequence = end_sequence;
+  (*rows)[*count].is_statement = is_statement;
+  (*rows)[*count].sequence = sequence;
+  (*rows)[*count].statement = NULL;
   ++*count;
   return true;
 }
 
-/* Releases temporary rows after their best function locations are copied. */
-static void dispose_rows(DwarfRow *rows, size_t count) {
+/* Releases decoded rows and their source filenames. */
+static void dispose_rows(WasmDwarfLineRow *rows, size_t count) {
   size_t index;
   for (index = 0; index < count; ++index)
     free(rows[index].file);
@@ -265,7 +257,7 @@ static bool set_line_error(WasmDwarfInfo *info, const char *message, Diagnostics
 }
 
 /* Decodes one DWARF v2-v4 line unit, including define_file and unknown extensions. */
-static bool parse_line_unit(Reader *section, DwarfRow **rows, size_t *row_count, WasmDwarfInfo *info,
+static bool parse_line_unit(Reader *section, WasmDwarfLineRow **rows, size_t *row_count, WasmDwarfInfo *info,
                             Diagnostics *diagnostics) {
   Reader unit, header;
   uint32_t unit_length, header_length;
@@ -279,7 +271,8 @@ static bool parse_line_unit(Reader *section, DwarfRow **rows, size_t *row_count,
   DwarfFile *files = NULL;
   size_t file_count = 0, index;
   uint32_t address = 0, file = 1, line = 1, column = 0;
-  bool address_valid = true;
+  bool address_valid = true, is_statement;
+  size_t sequence = *row_count;
   bool success = false;
 
   if (!read_u32(section, &unit_length) || unit_length == UINT32_MAX || unit_length > section->size - section->offset)
@@ -303,6 +296,7 @@ static bool parse_line_unit(Reader *section, DwarfRow **rows, size_t *row_count,
       (version >= 4 && !read_u8(&header, &maximum_operations)) || !read_u8(&header, &default_is_stmt) ||
       !read_u8(&header, &byte))
     goto malformed;
+  is_statement = default_is_stmt != 0;
   line_base = (int8_t)byte;
   if (!read_u8(&header, &line_range) || !read_u8(&header, &opcode_base) || line_range == 0 || opcode_base == 0 ||
       maximum_operations != 1)
@@ -353,13 +347,16 @@ static bool parse_line_unit(Reader *section, DwarfRow **rows, size_t *row_count,
       if (!read_u8(&unit, &extended))
         goto malformed;
       if (extended == 1) {
-        if (address_valid && !append_row(rows, row_count, address, line, column, file, files, file_count, true))
+        if (address_valid &&
+            !append_row(rows, row_count, address, line, column, file, files, file_count, true, is_statement, sequence))
           goto memory_failure;
+        sequence = *row_count;
         address = 0;
         address_valid = true;
         file = 1;
         line = 1;
         column = 0;
+        is_statement = default_is_stmt != 0;
       } else if (extended == 2) {
         uint32_t value = 0;
         size_t shift = 0;
@@ -389,12 +386,14 @@ static bool parse_line_unit(Reader *section, DwarfRow **rows, size_t *row_count,
       if (next_line < 0 || next_line > UINT32_MAX)
         goto malformed;
       line = (uint32_t)next_line;
-      if (address_valid && !append_row(rows, row_count, address, line, column, file, files, file_count, false))
+      if (address_valid &&
+          !append_row(rows, row_count, address, line, column, file, files, file_count, false, is_statement, sequence))
         goto memory_failure;
       continue;
     }
     if (opcode == 1) {
-      if (address_valid && !append_row(rows, row_count, address, line, column, file, files, file_count, false))
+      if (address_valid &&
+          !append_row(rows, row_count, address, line, column, file, files, file_count, false, is_statement, sequence))
         goto memory_failure;
     } else if (opcode == 2) {
       uint32_t advance;
@@ -424,6 +423,8 @@ static bool parse_line_unit(Reader *section, DwarfRow **rows, size_t *row_count,
     } else if (opcode == 5) {
       if (!read_uleb32(&unit, &column))
         goto malformed;
+    } else if (opcode == 6) {
+      is_statement = !is_statement;
     } else if (opcode == 8) {
       uint32_t advance = (uint32_t)((255u - opcode_base) / line_range) * minimum_instruction_length;
       if (address_valid && advance > UINT32_MAX - address)
@@ -465,7 +466,7 @@ done:
 }
 
 /* Parses every line unit while keeping unsupported DWARF nonfatal to translation. */
-static bool parse_line_section(const unsigned char *bytes, size_t size, DwarfRow **rows, size_t *row_count,
+static bool parse_line_section(const unsigned char *bytes, size_t size, WasmDwarfLineRow **rows, size_t *row_count,
                                WasmDwarfInfo *info, Diagnostics *diagnostics) {
   Reader section = {bytes, size, 0};
   if (info->line_table_present && !info->line_table_supported)
@@ -481,9 +482,9 @@ static bool parse_line_section(const unsigned char *bytes, size_t size, DwarfRow
   return true;
 }
 
-/* Reads original defined-function spans from the Wasm code section. */
-static bool read_function_spans(const unsigned char *bytes, size_t size, FunctionSpan **spans, size_t *span_count,
-                                Diagnostics *diagnostics) {
+/* Reads defined-function spans from the Wasm code section. */
+bool wasm_read_code_spans(const unsigned char *bytes, size_t size, size_t *code_offset,
+                          WasmCodeSpan **spans, size_t *span_count, Diagnostics *diagnostics) {
   Reader module = {bytes, size, 8};
   while (module.offset < module.size) {
     uint8_t id;
@@ -495,6 +496,7 @@ static bool read_function_spans(const unsigned char *bytes, size_t size, Functio
     }
     end = module.offset + section_size;
     if (id == 10) {
+      *code_offset = module.offset;
       Reader code = {module.bytes + module.offset, section_size, 0};
       uint32_t count, index;
       if (!read_uleb32(&code, &count))
@@ -530,8 +532,8 @@ malformed_code:
 }
 
 /* Chooses the earliest usable line row in each original function body. */
-static bool associate_function_rows(WasmDwarfInfo *info, const FunctionSpan *spans, size_t span_count,
-                                    const DwarfRow *rows, size_t row_count, Diagnostics *diagnostics) {
+static bool associate_function_rows(WasmDwarfInfo *info, const WasmCodeSpan *spans, size_t span_count,
+                                    const WasmDwarfLineRow *rows, size_t row_count, Diagnostics *diagnostics) {
   size_t function_index;
   info->functions = calloc(span_count, sizeof(*info->functions));
   if (span_count != 0 && info->functions == NULL) {
@@ -540,11 +542,12 @@ static bool associate_function_rows(WasmDwarfInfo *info, const FunctionSpan *spa
   }
   info->function_count = span_count;
   for (function_index = 0; function_index < span_count; ++function_index) {
-    const DwarfRow *best = NULL;
+    const WasmDwarfLineRow *best = NULL;
     size_t row_index;
     info->functions[function_index].defined_function_index = function_index;
+    info->functions[function_index].body = spans[function_index];
     for (row_index = 0; row_index < row_count; ++row_index) {
-      const DwarfRow *row = &rows[row_index];
+      const WasmDwarfLineRow *row = &rows[row_index];
       if (!row->end_sequence && row->line != 0 && row->address >= spans[function_index].start &&
           row->address < spans[function_index].end && (best == NULL || row->address < best->address))
         best = row;
@@ -569,9 +572,9 @@ bool wasm_dwarf_prepare_input(const char *contents, size_t size, char **filtered
   Reader module = {bytes, size, 8};
   unsigned char *output;
   size_t output_size = 8;
-  DwarfRow *rows = NULL;
+  WasmDwarfLineRow *rows = NULL;
   size_t row_count = 0;
-  FunctionSpan *spans = NULL;
+  WasmCodeSpan *spans = NULL;
   size_t span_count = 0;
   bool success = false;
 
@@ -640,9 +643,15 @@ bool wasm_dwarf_prepare_input(const char *contents, size_t size, char **filtered
     module.offset = section_end;
   }
   if (info->line_table_supported) {
-    if (!read_function_spans(bytes, size, &spans, &span_count, diagnostics) ||
+    if (!wasm_read_code_spans(bytes, size, &info->code_offset, &spans, &span_count, diagnostics) ||
         !associate_function_rows(info, spans, span_count, rows, row_count, diagnostics))
       goto done;
+  }
+  if (info->line_table_supported) {
+    info->rows = rows;
+    info->row_count = row_count;
+    rows = NULL;
+    row_count = 0;
   }
   *filtered = (char *)output;
   *filtered_size = output_size;
@@ -681,7 +690,10 @@ const WasmDwarfFunctionLocation *wasm_dwarf_find_function(const WasmDwarfInfo *i
     for (index = 0; index < info->function_count; ++index)
       if (info->functions[index].function_name != NULL && strcmp(info->functions[index].function_name, name) == 0)
         return &info->functions[index];
-  return defined_index < info->function_count ? &info->functions[defined_index] : NULL;
+  if (defined_index < info->function_count &&
+      (name == NULL || info->functions[defined_index].function_name == NULL))
+    return &info->functions[defined_index];
+  return NULL;
 }
 
 /* Releases all retained DWARF metadata. */
@@ -696,5 +708,6 @@ void wasm_dwarf_dispose(WasmDwarfInfo *info) {
   free(info->section_names);
   free(info->functions);
   free(info->line_error);
+  dispose_rows(info->rows, info->row_count);
   memset(info, 0, sizeof(*info));
 }

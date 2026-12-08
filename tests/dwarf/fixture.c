@@ -94,13 +94,13 @@ static int append_custom_section(Buffer *module, const char *name, const unsigne
 }
 
 /* Constructs a v4 line program with define_file and an unknown extension. */
-static int build_debug_line(Buffer *line) {
+static int build_debug_line(Buffer *line, uint16_t version) {
   static const uint8_t standard_lengths[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
   static const char filename[] = "fixture.zig";
   size_t unit_length_offset, header_length_offset, header_start;
 
   unit_length_offset = line->size;
-  if (!append_u32(line, 0) || !append_u16(line, 4))
+  if (!append_u32(line, 0) || !append_u16(line, version))
     return 0;
   header_length_offset = line->size;
   if (!append_u32(line, 0))
@@ -121,9 +121,17 @@ static int build_debug_line(Buffer *line) {
   /* Unknown extended opcodes must be skipped according to their payload size. */
   if (!append_u8(line, 0) || !append_u8(line, 2) || !append_u8(line, 0x7f) || !append_u8(line, 0x55))
     return 0;
-  /* Address 2 is the first body payload after count and body-size prefixes. */
-  if (!append_u8(line, 0) || !append_u8(line, 5) || !append_u8(line, 2) || !append_u32(line, 2) ||
-      !append_u8(line, 1) || !append_u8(line, 0) || !append_u8(line, 1) || !append_u8(line, 1))
+  /* The accepted fixture starts instructions at offset 3 after its local declarations. */
+  if (!append_u8(line, 0) || !append_u8(line, 5) || !append_u8(line, 2) || !append_u32(line, 3) ||
+      !append_u8(line, 1) ||
+      /* The global.set at payload offset 8 starts source line 38. */
+      !append_u8(line, 2) || !append_u8(line, 5) ||
+      !append_u8(line, 3) || !append_u8(line, 1) || !append_u8(line, 1) ||
+      /* The second function starts at code payload offset 18, source line 42. */
+      !append_u8(line, 2) || !append_u8(line, 10) ||
+      !append_u8(line, 3) || !append_u8(line, 4) || !append_u8(line, 1) ||
+      !append_u8(line, 2) || !append_u8(line, 2) ||
+      !append_u8(line, 0) || !append_u8(line, 1) || !append_u8(line, 1))
     return 0;
   patch_u32(line, unit_length_offset, (uint32_t)(line->size - unit_length_offset - 4));
   return 1;
@@ -155,7 +163,8 @@ int main(int argc, char **argv) {
   FILE *output;
   int status = 1;
 
-  if (argc != 3 || !read_file(argv[1], &module) || !build_debug_line(&line) ||
+  if ((argc != 3 && (argc != 4 || strcmp(argv[3], "unsupported-version") != 0)) ||
+      !read_file(argv[1], &module) || !build_debug_line(&line, argc == 4 ? 6 : 4) ||
       !append_custom_section(&module, ".debug_info", debug_info, sizeof(debug_info)) ||
       !append_custom_section(&module, ".debug_line", line.bytes, line.size) ||
       !append_custom_section(&module, "reloc..debug_line", relocation, sizeof(relocation)))

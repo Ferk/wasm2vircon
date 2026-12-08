@@ -6,6 +6,7 @@
 #include "validator.h"
 #include "vircon_ir.h"
 typedef struct LoweringOptions {
+  bool emit_debug;
   bool optimization_remarks;
   bool disable_loop_versioning;
 } LoweringOptions;

@@ -77,6 +77,10 @@ Unstripped frontend Wasm is accepted even when the installed Binaryen cannot
 decode its DWARF directly. See [WebAssembly DWARF input](docs/dwarf.md) for the
 supported line-table forms and current debugger-mapping limitations.
 
+For source breakpoints, stepping, and backtraces in v32sim, compile with
+`-g` and assemble with `v32as -g`. Debug records are opt-in and work at every
+backend optimization level. See the [debugger workflow](docs/dwarf.md#debugging-in-v32sim).
+
 To inspect lowering decisions while generating a cartridge's assembly:
 
 ```sh
@@ -213,20 +217,6 @@ notation with annotations for linear-memory operands and bulk frame zeroing.
 Existing files are protected. A skipped pass gives a snapshot of the IR at
 the point where that pass would have run. `--check-ir` reports structural
 errors with the stage and node index.
-
-Use `-g` to emit V32DBG function records and, when supported input DWARF is
-available, the first usable source location for each function. For example:
-
-```sh
-wasm2vircon game.wasm -g -e vircon_main -o game.asm
-v32as -g program -o game.vbin game.asm
-```
-
-Keep the resulting `game.vbin.debug` and `game.vbin.sym` beside `game.v32`
-for v32sim. Debug aliases use `__function_wasm_N`, where N is the decoded
-function index. The records provide function-level source anchors. Statement
-stepping and variable inspection need more precise metadata. Debug emission
-defaults to off and `-g0` disables it explicitly.
 
 CMake looks for `assemble` first and falls back to `v32as`. Set
 `VIRCON_ASSEMBLE_EXECUTABLE` for the compiler test suite or

@@ -25,6 +25,11 @@ specific WAT or C/ROM case instead of only reporting an umbrella profile test.
 Optional simulator variants are registered separately when the v32sim path and
 BIOS are configured.
 
+The `wasm2vircon-dwarf-input` test also checks the V32DBG sidecar when
+`v32as` is available. Set `WASM2VIRCON_V32AS_EXECUTABLE` to an explicit path
+if needed. With v32sim and a BIOS configured, the same test checks source
+breakpoints, statement stepping, and backtraces at both `-O0` and `-O2`.
+
 WAT metadata may specify `profile_expectations=<file>` to check literal
 fragments in `--report-profile` output, for example the decoded opcode names
 of narrow loads and stores.
