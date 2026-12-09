@@ -101,6 +101,10 @@ if(NOT status EQUAL 0 OR NOT output STREQUAL "" OR NOT messages MATCHES "${actua
 endif()
 invoke(2 --validate-only "${input}" --stats=json)
 invoke(2 --validate-only "${input}" -g)
+invoke(2 "${input}" --debug-prefix-map=missing)
+invoke(2 "${input}" --debug-prefix-map=from=)
+invoke(2 "${input}" --debug-prefix-map==to)
+invoke(2 --validate-only "${input}" --debug-prefix-map=from=to)
 invoke(2 --report-profile "${input}" -g0)
 
 invoke(0 --list-passes -fscalar-allocation -O0)

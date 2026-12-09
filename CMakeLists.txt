@@ -205,6 +205,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/man/wasm2vircon.1"
   DESTINATION "${CMAKE_INSTALL_MANDIR}/man1")
 install(FILES README.md LICENSE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(DIRECTORY docs/ DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs" FILES_MATCHING PATTERN "*.md")
+install(FILES tools/build-debug-cartridge.cmake DESTINATION "${CMAKE_INSTALL_DOCDIR}/tools")
 
 # Normal builds should produce only the compiler. CTest's module defaults this
 # option to ON, so define the standard switch first and keep the full test

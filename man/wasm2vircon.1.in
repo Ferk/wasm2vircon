@@ -69,6 +69,11 @@ and statement locations when instruction offsets can be verified.
 Use v32as \-g to generate the simulator's debug sidecar.
 These flags require translation mode.
 .TP
+.BI "\-\-debug-prefix-map " FROM=TO
+Rewrite source paths in V32DBG records in assembly and IR dumps.
+Use a dot for all relative paths. For repeated options, the longest
+matching path prefix wins, with ties going to the last option.
+.TP
 .BI "\-\-dump-ir=" FILE
 Write one assembly-shaped V32 IR snapshot with compiler metadata to a new
 file. The dump is created after assembly is written. Existing files are

@@ -29,7 +29,7 @@ if(NOT status EQUAL 0)
 endif()
 foreach(path IN ITEMS "${BINDIR}/${BINARY_NAME}" "${MANDIR}/man1/wasm2vircon.1"
     "${DOCDIR}/README.md" "${DOCDIR}/LICENSE" "${DOCDIR}/docs/v32-wasm-reference.md"
-    "${DOCDIR}/docs/v32-c-api.md")
+    "${DOCDIR}/docs/v32-c-api.md" "${DOCDIR}/tools/build-debug-cartridge.cmake")
   if(NOT EXISTS "${prefix}/${path}")
     message(FATAL_ERROR "installation is missing ${path}")
   endif()

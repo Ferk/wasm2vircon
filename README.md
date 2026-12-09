@@ -39,6 +39,10 @@ in its own README. The C/C++ and TinyGo examples use CMake, the Zig example
 uses `zig build`, the Rust example uses `cargo v32`, and the
 [AssemblyScript example](examples/as-boids) uses `npm run build`.
 
+For a linked Wasm module, the debug cartridge recipe runs wasm2vircon,
+v32as, and packrom and keeps the v32sim sidecars beside the cartridge.
+See the [debugger workflow](docs/dwarf.md#debugging-in-v32sim).
+
 To build the benchmark ROMs and collect optional v32sim measurements, run `cmake -P examples/test/benchmark.cmake`.
 See the [benchmark test README](examples/test/README.md) for requirements,
 output files, and options.

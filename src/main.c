@@ -111,14 +111,14 @@ static bool inspect_ir(IrInspection *inspection, const VirconIrProgram *program,
 
 /* Publish after assembly so even aliased paths cannot replace the output. */
 static bool publish_ir_dump(const IrInspection *inspection, const VirconIrProgram *program,
-                            Diagnostics *diagnostics) {
+                            const DebugPrefixMaps *maps, Diagnostics *diagnostics) {
   FILE *destination = fopen(inspection->path, "wbx");
   if (destination == NULL) {
     diagnostics_error(diagnostics, "cannot create new IR dump '%s'", inspection->path);
     return false;
   }
   const VirconIrProgram *snapshot = inspection->stage == IR_FINAL ? program : &inspection->snapshot;
-  bool success = write_vircon_ir_dump(destination, snapshot, ir_stage_name(inspection->stage));
+  bool success = write_vircon_ir_dump(destination, snapshot, ir_stage_name(inspection->stage), maps);
   if (fclose(destination) != 0 || !success) {
     remove(inspection->path);
     diagnostics_error(diagnostics, "could not finish IR dump '%s'", inspection->path);
@@ -231,6 +231,8 @@ static void print_usage(FILE *stream) {
           "      --dump-ir=FILE         Write an IR snapshot to a new file.\n"
           "      --dump-after=PASS      Select a snapshot stage (default: final).\n"
           "  -g, -g0                    Toggle source debug records (default: -g0).\n"
+          "      --debug-prefix-map FROM=TO\n"
+          "                             Rewrite source paths in debug records.\n"
           "      --check-ir             Check IR after lowering and backend passes.\n"
           "\n"
           "Optimization:\n"
@@ -304,6 +306,7 @@ int main(int argc, char **argv) {
   bool list_passes = false, backend_options_given = false;
   bool dump_stage_given = false;
   IrInspection inspection = {.stage = IR_FINAL};
+  DebugPrefixMaps maps = {0};
   int optimization_level = 2;
   int pass_overrides[PASS_COUNT] = {0};
   bool passes[PASS_COUNT];
@@ -406,6 +409,26 @@ int main(int argc, char **argv) {
     if (strcmp(argv[index], "-g") == 0 || strcmp(argv[index], "-g0") == 0) {
       debug_option_given = true;
       lowering_options.emit_debug = strcmp(argv[index], "-g") == 0;
+      continue;
+    }
+    if (strcmp(argv[index], "--debug-prefix-map") == 0 || strncmp(argv[index], "--debug-prefix-map=", 19) == 0) {
+      const char *spec = argv[index][18] == '=' ? argv[index] + 19 : (++index < argc ? argv[index] : "");
+      const char *equal = strchr(spec, '=');
+      if (equal == NULL || equal == spec || (unsigned char)equal[1] <= ' ' || strpbrk(equal + 1, ",\r\n") != NULL) {
+        diagnostics_error(&diagnostics, "--debug-prefix-map requires FROM=TO with an encodable destination");
+        goto done;
+      }
+      size_t length = (size_t)(equal - spec);
+      while (length > 1 && (spec[length - 1] == '/' || spec[length - 1] == '\\'))
+        --length;
+      DebugPrefixMap *items = realloc(maps.items, (maps.count + 1) * sizeof(*items));
+      if (items == NULL) {
+        diagnostics_error(&diagnostics, "out of memory storing debug prefix maps");
+        status = 1;
+        goto done;
+      }
+      maps.items = items;
+      maps.items[maps.count++] = (DebugPrefixMap){spec, length, equal + 1};
       continue;
     }
     if (strcmp(argv[index], "--check-ir") == 0) {
@@ -540,6 +563,10 @@ int main(int argc, char **argv) {
     diagnostics_error(&diagnostics, "-g and -g0 require translation mode");
     goto done;
   }
+  if ((validate_only || report_profile) && maps.count != 0) {
+    diagnostics_error(&diagnostics, "--debug-prefix-map requires translation mode");
+    goto done;
+  }
   if (dump_stage_given && inspection.path == NULL) {
     diagnostics_error(&diagnostics, "--dump-after requires --dump-ir=FILE");
     goto done;
@@ -655,11 +682,11 @@ int main(int argc, char **argv) {
   }
   if (verbose)
     diagnostics_note(&diagnostics, "writing assembly to '%s'", output_path);
-  if (!emit_vircon_assembly(&program, output_path, &diagnostics))
+  if (!emit_vircon_assembly(&program, output_path, &maps, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE)
     stats.times_ms[4] = cpu_time_ms();
-  if (inspection.path != NULL && !publish_ir_dump(&inspection, &program, &diagnostics))
+  if (inspection.path != NULL && !publish_ir_dump(&inspection, &program, &maps, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE)
     print_stats(stats_format, &stats, output_path);
@@ -667,6 +694,7 @@ int main(int argc, char **argv) {
 
 done:
   vircon_ir_dispose(&inspection.snapshot);
+  free(maps.items);
   if (status == 2)
     fputs("Try 'wasm2vircon --help' for usage.\n", stderr);
   free(owned_output_path);

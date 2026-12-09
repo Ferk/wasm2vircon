@@ -21,7 +21,29 @@ packrom -o game.v32 game.xml
 v32sim --cart-c-debug game.vbin.debug game.v32
 ```
 
-The ROM XML should refer to `game.vbin` as its cartridge binary. In v32sim,
+For a code-only cartridge with no textures or sounds, the
+[build recipe](../tools/build-debug-cartridge.cmake) runs the first three
+commands and asks v32as to generate the ROM XML:
+
+```sh
+cmake -DINPUT=game.wasm -DOUTPUT=build/game.v32 -P tools/build-debug-cartridge.cmake
+v32sim build/game.v32
+```
+
+It keeps `game.asm`, `game.vbin`, `game.xml`, and the debugger sidecars
+beside `game.v32`. If you omit `OUTPUT`, the cartridge goes in the current
+directory with the input's stem. The recipe is also installed under the
+wasm2vircon documentation directory in `tools/`.
+Use `-DWASM2VIRCON=...`, `-DV32AS=...`, and `-DPACKROM=...` to override
+tool discovery, and pass extra compiler arguments as a CMake list in
+`WASM2VIRCON_OPTIONS`.
+
+For a cartridge with assets, use the manual commands above with your own
+ROM XML. Set its binary entry to the generated `game.vbin`, relative to the
+XML file, and retain your texture and sound entries. Keep the final cartridge
+beside its sidecars for automatic discovery, or use `--cart-c-debug` as shown.
+
+In v32sim,
 set a breakpoint with `break FILE:LINE`, run `continue`, and use `bt` to see
 the generated function name. Use `set mode = src` and `step` to advance to the
 next mapped statement or function. Source paths come from the input line
@@ -41,6 +63,25 @@ Functions whose instructions or operands change, or whose different
 encodings cannot be verified, keep their function-entry anchors. Startup and
 shared runtime code have no source location. Variable inspection still
 requires DWARF variable and location records.
+
+### Source paths from another build
+
+Use `--debug-prefix-map FROM=TO` to rewrite the paths in assembly and IR
+dump records. For example, if DWARF records
+`/build/checkout/src/game.c` and your copy lives at
+`/home/me/game/src/game.c`, use:
+
+```sh
+wasm2vircon -g --debug-prefix-map /build/checkout=/home/me/game game.wasm
+```
+
+Assemble the result with `v32as -g`. In v32sim, break on the source line and
+run `list` after the breakpoint is hit to see the relocated source.
+Use `--debug-prefix-map .=/home/me/game` for relative DWARF paths.
+Repeat the option to map several source trees. The longest matching path
+prefix wins, and the last option wins ties.
+
+### Function names
 
 With `-g`, a function uses its export name or retained Wasm name when it is
 a unique debugger identifier. Missing, unsupported, or ambiguous names

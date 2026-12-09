@@ -80,10 +80,12 @@ function(run_checked)
 endfunction()
 
 function(run_debug_simulator marked commands)
-  get_filename_component(binary_name "${marked}.vbin" NAME)
-  file(WRITE "${marked}.xml"
-    "<rom-definition version=\"1.0\"><rom type=\"cartridge\" title=\"DWARF Test\" version=\"1.0\"/><binary path=\"${binary_name}\"/><textures/><sounds/></rom-definition>\n")
-  run_checked("${PACKROM}" -o "${marked}.v32" "${marked}.xml")
+  if(NOT EXISTS "${marked}.v32")
+    get_filename_component(binary_name "${marked}.vbin" NAME)
+    file(WRITE "${marked}.xml"
+      "<rom-definition version=\"1.0\"><rom type=\"cartridge\" title=\"DWARF Test\" version=\"1.0\"/><binary path=\"${binary_name}\"/><textures/><sounds/></rom-definition>\n")
+    run_checked("${PACKROM}" -o "${marked}.v32" "${marked}.xml")
+  endif()
   file(WRITE "${marked}.commands" "${commands}")
   execute_process(COMMAND "${V32SIM}" --batch --errorcheck --exit-status --fast
     --cart-c-debug "${marked}.vbin.debug" --fixed-clock --seed=1 --max-frames=120
@@ -141,10 +143,47 @@ foreach(level IN ITEMS 0 2)
   endif()
 endforeach()
 
+if(V32AS AND PACKROM)
+  get_filename_component(recipe "${TESTS_DIR}/../tools/build-debug-cartridge.cmake" ABSOLUTE)
+  set(built "${work}/recipe output/fixture")
+  set(recipe_args "-DINPUT=${work}/debug.wasm" "-DOUTPUT=${built}.v32"
+    "-DWASM2VIRCON=${TOOL}" "-DV32AS=${V32AS}")
+  run_checked("${CMAKE_COMMAND}" ${recipe_args} "-DPACKROM=${PACKROM}" -P "${recipe}")
+  run_checked("${CMAKE_COMMAND}" -E compare_files "${built}.vbin" "${work}/unmarked-O2.vbin")
+  file(READ "${built}.xml" definition)
+  if(NOT definition MATCHES "path=\"fixture.vbin\"")
+    message(FATAL_ERROR "generated XML does not reference the published binary")
+  endif()
+  if(V32SIM AND V32SIM_BIOS)
+    run_debug_simulator("${built}" "break fixture.zig:37\ncontinue\nbt\nquit\n")
+    if(NOT output MATCHES "triggered on .*fixture.zig:37" OR NOT output MATCHES "#0 +main")
+      message(FATAL_ERROR "generated cartridge did not resolve its source breakpoint:\n${output}")
+    endif()
+  endif()
+  file(SHA256 "${built}.v32" cartridge_hash)
+  file(SHA256 "${built}.vbin.debug" debug_hash)
+  execute_process(COMMAND "${CMAKE_COMMAND}" ${recipe_args} "-DPACKROM=${CMAKE_COMMAND}" -P "${recipe}"
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
+  file(SHA256 "${built}.v32" after_cartridge_hash)
+  file(SHA256 "${built}.vbin.debug" after_debug_hash)
+  if(status EQUAL 0 OR NOT error MATCHES "packrom failed" OR
+      NOT after_cartridge_hash STREQUAL cartridge_hash OR NOT after_debug_hash STREQUAL debug_hash)
+    message(FATAL_ERROR "failed packing did not preserve the previous cartridge and debug information")
+  endif()
+endif()
+
+# A relative path uses the source-root map. A partial filename is not a prefix.
+run_checked("${TOOL}" -g "--debug-prefix-map=.=source" "--debug-prefix-map=fixture=wrong"
+  "${work}/debug.wasm" -o "${work}/root-map.asm")
+file(READ "${work}/root-map.asm" assembly)
+if(NOT assembly MATCHES ";@src source/fixture.zig:38:" OR assembly MATCHES ";@src wrong")
+  message(FATAL_ERROR "relative source-root map did not respect path boundaries")
+endif()
+
 # Linked Clang output uses padded immediates for the call and static data accesses.
 if(CLANG AND WASM_LD)
   run_checked("${CLANG}" --target=wasm32 -gdwarf-4 -O0 -c
-    "${TESTS_DIR}/dwarf/clang-stepping.c" -o "${work}/clang-stepping.o")
+    "-fdebug-prefix-map=${TESTS_DIR}=/foreign/checkout" "${TESTS_DIR}/dwarf/clang-stepping.c" -o "${work}/clang-stepping.o")
   run_checked("${WASM_LD}" --no-entry --export=debug_entry
     -o "${work}/clang-stepping.wasm" "${work}/clang-stepping.o")
   run_checked("${WASM_LD}" --no-entry --export=debug_entry --strip-debug
@@ -194,6 +233,36 @@ if(CLANG AND WASM_LD)
       endif()
     endif()
   endforeach()
+
+  set(relocated "${work}/relocated source")
+  file(MAKE_DIRECTORY "${relocated}")
+  file(COPY "${TESTS_DIR}/dwarf/clang-stepping.c" DESTINATION "${relocated}")
+  set(mapped "${work}/mapped")
+  run_checked("${TOOL}" -g --entry debug_entry
+    "--debug-prefix-map=/foreign/checkout/dwarf-other=${work}/wrong"
+    "--debug-prefix-map=/foreign/checkout/dwarf=${work}/old"
+    --debug-prefix-map "/foreign/checkout/dwarf/=${relocated}"
+    "--debug-prefix-map=/foreign/checkout=${work}/less-specific"
+    "--dump-ir=${mapped}.ir" --dump-after=lowering "${work}/clang-stepping.wasm" -o "${mapped}.asm")
+  foreach(file IN ITEMS "${mapped}.asm" "${mapped}.ir")
+    file(READ "${file}" assembly)
+    string(FIND "${assembly}" ";@src ${relocated}/clang-stepping.c:9:" found)
+    if(found EQUAL -1 OR assembly MATCHES ";@src /foreign/checkout")
+      message(FATAL_ERROR "${file} did not remap the DWARF source path")
+    endif()
+  endforeach()
+  run_checked("${ASSEMBLE}" -o "${mapped}.official.vbin" "${mapped}.asm")
+  run_checked("${ASSEMBLE}" -o "${work}/clang-unmapped.vbin" "${work}/clang-O2.asm")
+  run_checked("${CMAKE_COMMAND}" -E compare_files "${mapped}.official.vbin" "${work}/clang-unmapped.vbin")
+  if(V32AS AND V32SIM AND V32SIM_BIOS AND PACKROM)
+    run_checked("${V32AS}" -g -o "${mapped}.vbin" "${mapped}.asm")
+    run_checked("${CMAKE_COMMAND}" -E compare_files "${mapped}.vbin" "${work}/clang-O2.vbin")
+    run_debug_simulator("${mapped}" "break clang-stepping.c:9\ncontinue\nlist\nquit\n")
+    string(FIND "${output}" "result = increment(result);" found)
+    if(found EQUAL -1 OR output MATCHES "cannot read the source file")
+      message(FATAL_ERROR "v32sim could not list the relocated source:\n${output}")
+    endif()
+  endif()
 endif()
 
 # Names that collide under v32sim's case-insensitive lookup use unique indices.
