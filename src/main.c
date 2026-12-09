@@ -32,8 +32,12 @@ typedef enum OptimizationPass {
   PASS_MEMORY_FORWARDING,
   PASS_DEAD_FRAME_STORES,
   PASS_SCALAR_ALLOCATION,
+  PASS_CONSTANT_PROPAGATION,
+  PASS_DEAD_REGISTER_WRITES,
   PASS_COUNT
 } OptimizationPass;
+
+enum { PASS_EXPLICIT_ONLY = -1 };
 
 static const struct {
   const char *name;
@@ -44,6 +48,8 @@ static const struct {
   [PASS_MEMORY_FORWARDING] = {"memory-forwarding", 2},
   [PASS_DEAD_FRAME_STORES] = {"dead-frame-stores", 2},
   [PASS_SCALAR_ALLOCATION] = {"scalar-allocation", 2},
+  [PASS_CONSTANT_PROPAGATION] = {"constant-propagation", PASS_EXPLICIT_ONLY},
+  [PASS_DEAD_REGISTER_WRITES] = {"dead-register-writes", PASS_EXPLICIT_ONLY},
 };
 
 typedef enum IrStage {
@@ -52,7 +58,9 @@ typedef enum IrStage {
   IR_MEMORY_FORWARDING,
   IR_DEAD_FRAME_STORES,
   IR_SCALAR_ALLOCATION,
+  IR_CONSTANT_PROPAGATION,
   IR_FINAL_CLEANUP,
+  IR_DEAD_REGISTER_WRITES,
   IR_FINAL,
   IR_STAGE_COUNT
 } IrStage;
@@ -64,6 +72,8 @@ static const char *ir_stage_name(IrStage stage) {
   case IR_MEMORY_FORWARDING: return optimization_passes[PASS_MEMORY_FORWARDING].name;
   case IR_DEAD_FRAME_STORES: return optimization_passes[PASS_DEAD_FRAME_STORES].name;
   case IR_SCALAR_ALLOCATION: return optimization_passes[PASS_SCALAR_ALLOCATION].name;
+  case IR_CONSTANT_PROPAGATION: return optimization_passes[PASS_CONSTANT_PROPAGATION].name;
+  case IR_DEAD_REGISTER_WRITES: return optimization_passes[PASS_DEAD_REGISTER_WRITES].name;
   case IR_FINAL_CLEANUP: return "final-cleanup";
   case IR_FINAL: return "final";
   default: return "";
@@ -131,6 +141,7 @@ typedef struct CompileStats {
   size_t reachable_functions;
   size_t instructions_before, instructions_after;
   size_t forwarded_loads, removed_frame_stores, allocated_operands;
+  size_t constant_rewrites, removed_register_writes;
   double times_ms[5];
 } CompileStats;
 
@@ -170,9 +181,11 @@ static void print_stats(StatsFormat format, const CompileStats *stats, const cha
     printf("{\"schema_version\":1,\"reachable_functions\":%zu,"
            "\"instructions_before\":%zu,\"instructions_after\":%zu,"
            "\"forwarded_loads\":%zu,\"removed_frame_stores\":%zu,"
-           "\"allocated_frame_operands\":%zu,\"assembly_bytes\":",
+           "\"allocated_frame_operands\":%zu,\"constant_rewrites\":%zu,"
+           "\"removed_register_writes\":%zu,\"assembly_bytes\":",
            stats->reachable_functions, stats->instructions_before, stats->instructions_after,
-           stats->forwarded_loads, stats->removed_frame_stores, stats->allocated_operands);
+           stats->forwarded_loads, stats->removed_frame_stores, stats->allocated_operands,
+           stats->constant_rewrites, stats->removed_register_writes);
     if (have_size)
       printf("%" PRIdMAX, (intmax_t)file.st_size);
     else
@@ -184,6 +197,8 @@ static void print_stats(StatsFormat format, const CompileStats *stats, const cha
             "%zu frame operands allocated to registers\n",
             stats->reachable_functions, stats->instructions_before, stats->instructions_after,
             stats->forwarded_loads, stats->removed_frame_stores, stats->allocated_operands);
+    fprintf(stderr, "wasm2vircon: stats: %zu CFG constant rewrites, %zu dead register writes removed\n",
+            stats->constant_rewrites, stats->removed_register_writes);
     if (have_size)
       fprintf(stderr, "wasm2vircon: stats: %" PRIdMAX " assembly bytes\n", (intmax_t)file.st_size);
     else
@@ -528,15 +543,21 @@ int main(int argc, char **argv) {
                                     "together");
     goto done;
   }
-  for (size_t pass = 0; pass < PASS_COUNT; ++pass)
+  for (size_t pass = 0; pass < PASS_COUNT; ++pass) {
+    int minimum = optimization_passes[pass].minimum_level;
     passes[pass] = pass_overrides[pass] == 0
-        ? optimization_level >= optimization_passes[pass].minimum_level
+        ? minimum != PASS_EXPLICIT_ONLY && optimization_level >= minimum
         : pass_overrides[pass] > 0;
+  }
   if (list_passes) {
     puts("Backend pass             Enabled from  Selected");
-    for (size_t pass = 0; pass < PASS_COUNT; ++pass)
-      printf("%-24s -O%d           %s\n", optimization_passes[pass].name,
-             optimization_passes[pass].minimum_level, passes[pass] ? "on" : "off");
+    for (size_t pass = 0; pass < PASS_COUNT; ++pass) {
+      int minimum = optimization_passes[pass].minimum_level;
+      if (minimum == PASS_EXPLICIT_ONLY)
+        printf("%-24s %-13s %s\n", optimization_passes[pass].name, "opt-in", passes[pass] ? "on" : "off");
+      else
+        printf("%-24s -O%d           %s\n", optimization_passes[pass].name, minimum, passes[pass] ? "on" : "off");
+    }
     puts("\nIR dump stages:");
     for (IrStage stage = IR_LOWERING; stage < IR_STAGE_COUNT; ++stage)
       printf("  %s\n", ir_stage_name(stage));
@@ -672,9 +693,17 @@ int main(int argc, char **argv) {
     stats.allocated_operands = vircon_ir_allocate_scalars(&program);
   if (!inspect_ir(&inspection, &program, IR_SCALAR_ALLOCATION, &diagnostics))
     goto done;
+  if (passes[PASS_CONSTANT_PROPAGATION])
+    stats.constant_rewrites = vircon_ir_propagate_constants(&program);
+  if (!inspect_ir(&inspection, &program, IR_CONSTANT_PROPAGATION, &diagnostics))
+    goto done;
   if (passes[PASS_LOCAL_SIMPLIFICATION])
     vircon_ir_optimize_local(&program);
   if (!inspect_ir(&inspection, &program, IR_FINAL_CLEANUP, &diagnostics))
+    goto done;
+  if (passes[PASS_DEAD_REGISTER_WRITES])
+    stats.removed_register_writes = vircon_ir_eliminate_dead_register_writes(&program);
+  if (!inspect_ir(&inspection, &program, IR_DEAD_REGISTER_WRITES, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE) {
     stats.times_ms[3] = cpu_time_ms();

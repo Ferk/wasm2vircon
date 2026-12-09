@@ -174,6 +174,10 @@ size_t vircon_ir_forward_memory(VirconIrProgram *program);
 size_t vircon_ir_allocate_scalars(VirconIrProgram *program);
 /* Removes frame stores proven dead by compiler-owned control-flow liveness. */
 void vircon_ir_eliminate_dead_frame_stores(VirconIrProgram *program);
+/* Folds proven integer constants across control-flow joins. */
+size_t vircon_ir_propagate_constants(VirconIrProgram *program);
+/* Removes dead moves into general registers after allocation. */
+size_t vircon_ir_eliminate_dead_register_writes(VirconIrProgram *program);
 /* Checks instruction shape and references in the generated IR. */
 bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnostics *diagnostics);
 

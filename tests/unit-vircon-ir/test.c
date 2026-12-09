@@ -169,6 +169,78 @@ done:
   return success;
 }
 
+static bool test_constant_propagation(Diagnostics *diagnostics) {
+  VirconIrProgram program = {0};
+  bool success = false;
+  if (!append_instruction(&program, diagnostics, "  jf R2, __other") ||
+      !append_instruction(&program, diagnostics, "  mov R5, 7") ||
+      !append_instruction(&program, diagnostics, "  mov R6, 3") ||
+      !append_instruction(&program, diagnostics, "  jmp __join") ||
+      !vircon_ir_append_label(&program, "__other", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  mov R5, 7") ||
+      !append_instruction(&program, diagnostics, "  mov R6, 4") ||
+      !vircon_ir_append_label(&program, "__join", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  iadd R5, 2") ||
+      !append_instruction(&program, diagnostics, "  mov R1, R6") ||
+      !append_instruction(&program, diagnostics, "  jt R5, __call") ||
+      !append_instruction(&program, diagnostics, "  jf R5, __call") ||
+      !vircon_ir_append_label(&program, "__call", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  call __external") ||
+      !append_instruction(&program, diagnostics, "  mov R0, R5") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  program.nodes[8].debug_file = "fixture.c";
+  program.nodes[8].debug_line = 42;
+  if (vircon_ir_propagate_constants(&program) != 3 || program.count != 15 ||
+      program.nodes[8].opcode != VIRCON_IR_OPCODE_MOV ||
+      program.nodes[8].operands[1].immediate != 9 || program.nodes[8].debug_line != 42 ||
+      program.nodes[9].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program.nodes[10].opcode != VIRCON_IR_OPCODE_JMP || program.nodes[10].operand_count != 1 ||
+      strcmp(program.nodes[10].operands[0].symbol, "__call") != 0 ||
+      program.nodes[13].operands[1].kind != VIRCON_IR_OPERAND_REGISTER)
+    goto done;
+
+  vircon_ir_dispose(&program);
+  if (!append_instruction(&program, diagnostics, "  mov R4, 1") ||
+      !vircon_ir_append_label(&program, "__loop", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  iadd R4, 1") ||
+      !append_instruction(&program, diagnostics, "  jt R2, __loop") ||
+      !append_instruction(&program, diagnostics, "  mov R0, R4") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  success = vircon_ir_propagate_constants(&program) == 0;
+done:
+  vircon_ir_dispose(&program);
+  return success;
+}
+
+static bool test_dead_register_writes(Diagnostics *diagnostics) {
+  VirconIrProgram program = {0};
+  bool success = false;
+  if (!append_instruction(&program, diagnostics, "  mov R4, 1") ||
+      !append_instruction(&program, diagnostics, "  mov R5, R4") ||
+      !append_instruction(&program, diagnostics, "  mov R6, 7") ||
+      !append_instruction(&program, diagnostics, "  jt R2, __return") ||
+      !append_instruction(&program, diagnostics, "  mov R6, 9") ||
+      !vircon_ir_append_label(&program, "__return", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  mov R0, R6") ||
+      !append_instruction(&program, diagnostics, "  mov R1, 8") ||
+      !append_instruction(&program, diagnostics, "  mov R3, [R8]") ||
+      !append_instruction(&program, diagnostics, "  in R7, 0x300") ||
+      !append_instruction(&program, diagnostics, "  idiv R9, R2") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  success = vircon_ir_eliminate_dead_register_writes(&program) == 2 && program.count == 10 &&
+            program.nodes[0].operands[1].immediate == 7 &&
+            program.nodes[2].operands[1].immediate == 9 &&
+            program.nodes[5].operands[0].reg == VIRCON_IR_REGISTER_R1 &&
+            program.nodes[6].operands[1].kind == VIRCON_IR_OPERAND_MEMORY_REGISTER &&
+            program.nodes[7].opcode == VIRCON_IR_OPCODE_IN && program.nodes[8].opcode == VIRCON_IR_OPCODE_IDIV;
+done:
+  vircon_ir_dispose(&program);
+  return success;
+}
+
 /* Verifies that generated target operations become structured, typed nodes. */
 int main(void) {
   Diagnostics diagnostics;
@@ -184,7 +256,8 @@ int main(void) {
   if (diagnostic_stream == NULL)
     return 1;
   diagnostics_init(&diagnostics, diagnostic_stream);
-  if (!test_scalar_allocation(&diagnostics) || !test_cfg_memory_merges(&diagnostics)) {
+  if (!test_scalar_allocation(&diagnostics) || !test_cfg_memory_merges(&diagnostics) ||
+      !test_constant_propagation(&diagnostics) || !test_dead_register_writes(&diagnostics)) {
     fclose(diagnostic_stream);
     return 26;
   }

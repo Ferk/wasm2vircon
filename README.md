@@ -209,6 +209,17 @@ An explicit `-fPASS` or `-fno-PASS` takes precedence over the preset
 regardless of order. When a switch is repeated for the same pass, the last
 setting wins. The last `-O` flag selects the preset.
 
+Two native IR passes are available as opt-in switches for comparing output:
+
+```sh
+wasm2vircon game.wasm -O2 -fconstant-propagation -fdead-register-writes --stats
+```
+
+`constant-propagation` tracks integer register values across control-flow
+joins and folds proven branches and arithmetic. `dead-register-writes`
+removes unused register moves after allocation and final local cleanup.
+The statistics report transformations from both passes.
+
 To inspect an intermediate stage, choose a new dump filename and a stage
 from `--list-passes`.
 

@@ -103,9 +103,13 @@ endfunction()
 foreach(level IN ITEMS 0 2)
   set(marked "${work}/marked-O${level}")
   set(unmarked "${work}/unmarked-O${level}")
-  run_checked("${TOOL}" -g0 "-O${level}" -g --input-optimization=locals --check-ir
+  set(extra_passes)
+  if(level EQUAL 2)
+    set(extra_passes -fconstant-propagation -fdead-register-writes)
+  endif()
+  run_checked("${TOOL}" ${extra_passes} -g0 "-O${level}" -g --input-optimization=locals --check-ir
     "--dump-ir=${marked}.ir" --dump-after=lowering "${work}/debug.wasm" -o "${marked}.asm")
-  run_checked("${TOOL}" -g "-O${level}" -g0 --input-optimization=locals "${work}/debug.wasm" -o "${unmarked}.asm")
+  run_checked("${TOOL}" ${extra_passes} -g "-O${level}" -g0 --input-optimization=locals "${work}/debug.wasm" -o "${unmarked}.asm")
   foreach(file IN ITEMS "${marked}.asm" "${marked}.ir")
     file(READ "${file}" assembly)
     foreach(fragment IN ITEMS ";@lang wasm" ";@src -" ";@src fixture.zig:37:0"

@@ -120,8 +120,12 @@ Disable a named backend pass. An explicit pass setting overrides the preset
 regardless of argument order. The last setting for each pass wins.
 .TP
 .B \-\-list-passes
-List pass names, the minimum preset that enables each one and the effective
-settings for the supplied preset and overrides. No input module is required.
+List pass names, their minimum preset or opt-in status, and the effective
+settings. No input module is required.
+The
+.BR constant-propagation " and " dead-register-writes
+passes are opt-in. Enable them with
+.BR \-fconstant-propagation " and " \-fdead-register-writes .
 .TP
 .BI "--input-optimization " PROFILE
 Select an explicit Binaryen input-pass profile:
@@ -170,7 +174,8 @@ on standard error as applicable to the selected mode.
 Print statistics on standard error after successful translation.
 The summary counts reachable defined functions, target instructions before
 and after IR optimization, loads rewritten by CFG memory forwarding, dead
-frame stores removed, frame operands rewritten by scalar allocation and
+frame stores removed, frame operands rewritten by scalar allocation,
+CFG constant rewrites, dead register writes removed and
 assembly text bytes. Stage timings use host CPU milliseconds.
 .TP
 .B \-\-stats=json

@@ -1088,6 +1088,8 @@ static bool build_ir_cfg(const VirconIrProgram *program, IrCfg *cfg) {
       size_t target;
       if (find_ir_label(labels, label_count, node->operands[0].symbol, &target))
         cfg->roots[target] = true;
+    } else if (node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_CALL) {
+      indirect = true;
     }
   }
   for (size_t i = 0; i < count; ++i) {
@@ -1397,7 +1399,7 @@ done:
 #define ALLOCATABLE_REGISTERS UINT32_C(0x3FFF)
 #define ALL_IR_REGISTERS UINT32_C(0x3FFFF)
 
-static void scalar_register_use_def(const VirconIrNode *node, uint32_t *use, uint32_t *definition) {
+static void register_use_def(const VirconIrNode *node, uint32_t *use, uint32_t *definition) {
   *use = *definition = 0;
   if (node->kind != VIRCON_IR_NODE_INSTRUCTION)
     return;
@@ -1420,7 +1422,8 @@ static void scalar_register_use_def(const VirconIrNode *node, uint32_t *use, uin
     *use = *definition = ALL_IR_REGISTERS;
     break;
   case VIRCON_IR_OPCODE_RET:
-    *use |= (UINT32_C(1) << VIRCON_IR_REGISTER_R0) | (UINT32_C(1) << VIRCON_IR_REGISTER_SP) |
+    *use |= (UINT32_C(1) << VIRCON_IR_REGISTER_R0) | (UINT32_C(1) << VIRCON_IR_REGISTER_R1) |
+            (UINT32_C(1) << VIRCON_IR_REGISTER_SP) |
             (UINT32_C(1) << VIRCON_IR_REGISTER_BP);
     break;
   case VIRCON_IR_OPCODE_PUSH:
@@ -1503,7 +1506,7 @@ static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, 
     goto done;
   for (size_t i = 0; i < count; ++i) {
     const VirconIrNode *node = &program->nodes[first + i];
-    scalar_register_use_def(node, &reg_uses[i], &reg_definitions[i]);
+    register_use_def(node, &reg_uses[i], &reg_definitions[i]);
     for (size_t j = 0; j < node->operand_count; ++j) {
       const VirconIrOperand *operand = &node->operands[j];
       int32_t slot;
@@ -1668,4 +1671,221 @@ size_t vircon_ir_allocate_scalars(VirconIrProgram *program) {
   }
   dispose_ir_cfg(&cfg);
   return rewritten;
+}
+
+typedef struct RegisterConstants {
+  uint32_t values[VIRCON_IR_REGISTER_R14];
+  uint32_t known;
+  bool reached;
+} RegisterConstants;
+
+static bool cfg_constant_operand(const RegisterConstants *state, const VirconIrOperand *operand, uint32_t *value) {
+  if (operand->kind == VIRCON_IR_OPERAND_IMMEDIATE) {
+    *value = operand->immediate;
+    return true;
+  }
+  if (operand->kind != VIRCON_IR_OPERAND_REGISTER || operand->reg >= VIRCON_IR_REGISTER_R14 ||
+      !(state->known & (UINT32_C(1) << operand->reg)))
+    return false;
+  *value = state->values[operand->reg];
+  return true;
+}
+
+static RegisterConstants merge_register_constants(const IrCfg *cfg, const RegisterConstants *outputs, size_t index) {
+  RegisterConstants merged = {.reached = cfg->roots[index]};
+  for (size_t edge = cfg->predecessor_offsets[index]; edge < cfg->predecessor_offsets[index + 1]; ++edge) {
+    const RegisterConstants *pred = &outputs[cfg->predecessors[edge]];
+    if (!pred->reached)
+      continue;
+    if (!merged.reached) {
+      merged = *pred;
+      continue;
+    }
+    merged.known &= pred->known;
+    for (size_t reg = 0; reg < VIRCON_IR_REGISTER_R14; ++reg)
+      if ((merged.known & (UINT32_C(1) << reg)) && merged.values[reg] != pred->values[reg])
+        merged.known &= ~(UINT32_C(1) << reg);
+  }
+  return merged;
+}
+
+static bool integer_register_result(const VirconIrNode *node, const RegisterConstants *input,
+                                    uint32_t *result, bool *comparison) {
+  if (node->kind != VIRCON_IR_NODE_INSTRUCTION || node->operand_count != 2 ||
+      node->operands[0].kind != VIRCON_IR_OPERAND_REGISTER || node->operands[0].reg >= VIRCON_IR_REGISTER_R14)
+    return false;
+  uint32_t left, right;
+  if (!cfg_constant_operand(input, &node->operands[1], &right))
+    return false;
+  if (node->opcode == VIRCON_IR_OPCODE_MOV) {
+    *result = right;
+    *comparison = false;
+    return true;
+  }
+  return cfg_constant_operand(input, &node->operands[0], &left) &&
+         fold_integer_operation(node->opcode, left, right, result, comparison);
+}
+
+static bool constant_states_equal(const RegisterConstants *a, const RegisterConstants *b) {
+  if (a->reached != b->reached || a->known != b->known)
+    return false;
+  for (size_t reg = 0; reg < VIRCON_IR_REGISTER_R14; ++reg)
+    if ((a->known & (UINT32_C(1) << reg)) && a->values[reg] != b->values[reg])
+      return false;
+  return true;
+}
+
+static bool fold_cfg_instruction(VirconIrNode *node, const RegisterConstants *input, bool *remove) {
+  uint32_t value;
+  bool comparison;
+  if (node->kind != VIRCON_IR_NODE_INSTRUCTION || node->operand_count != 2)
+    return false;
+  if ((node->opcode == VIRCON_IR_OPCODE_JT || node->opcode == VIRCON_IR_OPCODE_JF) &&
+      cfg_constant_operand(input, &node->operands[0], &value)) {
+    if ((node->opcode == VIRCON_IR_OPCODE_JT) != (value != 0)) {
+      *remove = true;
+    } else {
+      node->opcode = VIRCON_IR_OPCODE_JMP;
+      node->operands[0] = node->operands[1];
+      node->operands[1] = (VirconIrOperand){0};
+      node->operand_count = 1;
+    }
+    return true;
+  }
+  /* A register RHS occupies no extra ROM word. Track its value for later
+   * users, but only materialize a folded constant when the instruction
+   * already pays for an immediate word. */
+  if (node->opcode != VIRCON_IR_OPCODE_MOV && node->operands[1].kind == VIRCON_IR_OPERAND_IMMEDIATE &&
+      integer_register_result(node, input, &value, &comparison)) {
+    rewrite_as_constant_move(node, value, comparison);
+    return true;
+  }
+  return false;
+}
+
+/* Only rewrite after convergence, keeping both edges of conditionals in the
+ * analysis. An unresolved loop backedge can invalidate a promising fact. */
+size_t vircon_ir_propagate_constants(VirconIrProgram *program) {
+  IrCfg cfg;
+  size_t count = program->count, rewritten = 0;
+  if (count > (64u * 1024u * 1024u) / sizeof(RegisterConstants) || !build_ir_cfg(program, &cfg))
+    return 0;
+  RegisterConstants *outputs = calloc(count, sizeof(*outputs));
+  if (outputs == NULL) {
+    dispose_ir_cfg(&cfg);
+    return 0;
+  }
+
+  bool changed;
+  do {
+    changed = false;
+    for (size_t i = 0; i < count; ++i) {
+      RegisterConstants result = merge_register_constants(&cfg, outputs, i);
+      if (!result.reached)
+        continue;
+      const VirconIrNode *node = &program->nodes[i];
+      uint32_t value, use, definition;
+      bool comparison;
+      bool known = integer_register_result(node, &result, &value, &comparison);
+      register_use_def(node, &use, &definition);
+      result.known &= ~definition;
+      if (known) {
+        VirconIrRegister reg = node->operands[0].reg;
+        result.known |= UINT32_C(1) << reg;
+        result.values[reg] = value;
+      }
+      changed |= !constant_states_equal(&outputs[i], &result);
+      outputs[i] = result;
+    }
+  } while (changed);
+
+  size_t write = 0;
+  for (size_t i = 0; i < count; ++i) {
+    VirconIrNode *node = &program->nodes[i];
+    RegisterConstants input = merge_register_constants(&cfg, outputs, i);
+    bool remove = false;
+    if (input.reached)
+      rewritten += fold_cfg_instruction(node, &input, &remove);
+    if (remove) {
+      dispose_node(node);
+      continue;
+    }
+    if (write != i) {
+      program->nodes[write] = *node;
+      memset(node, 0, sizeof(*node));
+    }
+    ++write;
+  }
+  program->count = write;
+  free(outputs);
+  dispose_ir_cfg(&cfg);
+  return rewritten;
+}
+
+static bool removable_register_move(const VirconIrNode *node, uint32_t live_after) {
+  return node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_MOV &&
+         node->operand_count == 2 && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
+         node->operands[0].reg < VIRCON_IR_REGISTER_R14 &&
+         !(live_after & (UINT32_C(1) << node->operands[0].reg)) &&
+         (node->operands[1].kind == VIRCON_IR_OPERAND_REGISTER ||
+          node->operands[1].kind == VIRCON_IR_OPERAND_IMMEDIATE);
+}
+
+size_t vircon_ir_eliminate_dead_register_writes(VirconIrProgram *program) {
+  IrCfg cfg;
+  size_t count = program->count, removed = 0;
+  if (!build_ir_cfg(program, &cfg))
+    return 0;
+  uint32_t *live_before = calloc(count, sizeof(*live_before));
+  bool *dead = calloc(count, sizeof(*dead));
+  if (live_before == NULL || dead == NULL)
+    goto done;
+
+  bool changed;
+  do {
+    changed = false;
+    for (size_t cursor = count; cursor != 0; --cursor) {
+      size_t i = cursor - 1;
+      const VirconIrNode *node = &program->nodes[i];
+      uint32_t live = 0;
+      /* Keep the native register state available to the debugger at HLT,
+       * including the shared trap. An indirect jump may read any register
+       * at its destination. */
+      if (node->kind == VIRCON_IR_NODE_INSTRUCTION &&
+          (node->opcode == VIRCON_IR_OPCODE_HLT ||
+           (node->opcode == VIRCON_IR_OPCODE_JMP && node->operands[0].kind != VIRCON_IR_OPERAND_SYMBOL)))
+        live = ALL_IR_REGISTERS;
+      for (size_t edge = 0; edge < cfg.successor_counts[i]; ++edge)
+        live |= live_before[cfg.successors[i][edge]];
+      dead[i] = removable_register_move(node, live);
+      if (!dead[i]) {
+        uint32_t use, definition;
+        register_use_def(node, &use, &definition);
+        live = use | (live & ~definition);
+      }
+      changed |= live_before[i] != live;
+      live_before[i] = live;
+    }
+  } while (changed);
+
+  size_t write = 0;
+  for (size_t i = 0; i < count; ++i) {
+    VirconIrNode *node = &program->nodes[i];
+    if (dead[i]) {
+      dispose_node(node);
+      ++removed;
+      continue;
+    }
+    if (write != i) {
+      program->nodes[write] = *node;
+      memset(node, 0, sizeof(*node));
+    }
+    ++write;
+  }
+  program->count = write;
+done:
+  free(live_before);
+  free(dead);
+  dispose_ir_cfg(&cfg);
+  return removed;
 }
