@@ -77,6 +77,24 @@ In script mode the options are `EXAMPLES` and `ENABLE_V32SIM`; the
 configuration above. CTest cache settings do not carry over to a separate
 `cmake -P` invocation.
 
+## Comparing backend passes
+
+You can replay the collector's saved Wasm with a semicolon-separated list
+of compiler arguments in `BACKEND_OPTIONS`. Keep the same Wasm, BIOS, and
+simulator for each comparison.
+
+```sh
+cmake -DWASM_INPUT_DIR=build/optimization-baseline/inputs \
+  '-DBACKEND_OPTIONS=-O2;-fframe-trimming;-fspill-compaction' \
+  -DOUTPUT_DIR=build/compacted -P examples/test/benchmark.cmake
+```
+
+Compare program words and maximum per-function frame words in
+`summary.csv`, and CPU usage and FPS for matching cases in
+`tour-results.csv`. The collector records the selected options in
+`environment.txt`. A zero-word reservation still counts as a function
+frame when the BP prologue is present.
+
 ## Comparing input canonicalization
 
 The collector now saves the exact measured Wasm modules in `inputs/`, named

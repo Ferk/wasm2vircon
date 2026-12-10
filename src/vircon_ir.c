@@ -920,6 +920,13 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
       problem = "invalid instruction or operand count";
       goto invalid;
     }
+    if (node->frame_reservation &&
+        (node->opcode != VIRCON_IR_OPCODE_ISUB || node->operands[0].kind != VIRCON_IR_OPERAND_REGISTER ||
+         node->operands[0].reg != VIRCON_IR_REGISTER_SP || node->operands[1].kind != VIRCON_IR_OPERAND_IMMEDIATE ||
+         (uint64_t)node->frame_local_words + node->frame_outgoing_words > node->operands[1].immediate)) {
+      problem = "invalid frame reservation metadata";
+      goto invalid;
+    }
     if (node->frame_zero_words != 0 && node->opcode != VIRCON_IR_OPCODE_SETS) {
       problem = "frame zeroing metadata on an instruction other than SETS";
       goto invalid;
@@ -2031,4 +2038,143 @@ done:
   free(dead);
   dispose_ir_cfg(&cfg);
   return removed;
+}
+
+#define SPILL_SLOT_LIMIT 64u
+
+static bool register_move(const VirconIrNode *node, VirconIrRegister dst, VirconIrRegister src) {
+  return node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_MOV &&
+         node->operand_count == 2 && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
+         node->operands[0].reg == dst && node->operands[1].kind == VIRCON_IR_OPERAND_REGISTER &&
+         node->operands[1].reg == src;
+}
+
+/* The compiler can take BP's address to initialize the unshifted local area. */
+static bool bulk_local_zeroing(const VirconIrNode *nodes, uint32_t locals) {
+  const VirconIrNode *sub = &nodes[1], *sets = &nodes[2];
+  return locals != 0 && register_move(&nodes[0], VIRCON_IR_REGISTER_R13, VIRCON_IR_REGISTER_BP) &&
+         sub->kind == VIRCON_IR_NODE_INSTRUCTION && sub->opcode == VIRCON_IR_OPCODE_ISUB &&
+         sub->operand_count == 2 && sub->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
+         sub->operands[0].reg == VIRCON_IR_REGISTER_R13 && sub->operands[1].kind == VIRCON_IR_OPERAND_IMMEDIATE &&
+         sub->operands[1].immediate == locals && sets->kind == VIRCON_IR_NODE_INSTRUCTION &&
+         sets->opcode == VIRCON_IR_OPCODE_SETS && sets->frame_zero_words == locals;
+}
+
+static size_t spill_index(const VirconIrOperand *operand, uint32_t locals) {
+  int32_t displacement;
+  if (!frame_slot_operand(operand, &displacement) || -(int64_t)displacement <= locals)
+    return SIZE_MAX;
+  return (size_t)(-(int64_t)displacement - locals - 1);
+}
+
+static bool collect_spills(const VirconIrNode *nodes, size_t count, uint32_t locals,
+                           uint32_t outgoing, size_t capacity, bool *used) {
+  for (size_t i = 0; i < count; ++i) {
+    const VirconIrNode *node = &nodes[i];
+    if (node->kind == VIRCON_IR_NODE_LABEL)
+      continue;
+    if (node->kind != VIRCON_IR_NODE_INSTRUCTION)
+      return false;
+    if (count - i >= 3 && bulk_local_zeroing(node, locals)) {
+      i += 2;
+      continue;
+    }
+    if (node->opcode == VIRCON_IR_OPCODE_SETS || node->opcode == VIRCON_IR_OPCODE_PUSH ||
+        node->opcode == VIRCON_IR_OPCODE_POP ||
+        ((node->opcode == VIRCON_IR_OPCODE_CALL || node->opcode == VIRCON_IR_OPCODE_JMP) &&
+         node->operands[0].kind != VIRCON_IR_OPERAND_SYMBOL))
+      return false;
+    for (size_t j = 0; j < node->operand_count; ++j) {
+      const VirconIrOperand *operand = &node->operands[j];
+      if (scalar_unknown_memory(operand) ||
+          (operand->kind == VIRCON_IR_OPERAND_REGISTER && operand->reg >= VIRCON_IR_REGISTER_R14) ||
+          (operand->kind == VIRCON_IR_OPERAND_MEMORY_REGISTER &&
+           (operand->reg == VIRCON_IR_REGISTER_R14 || operand->reg == VIRCON_IR_REGISTER_R15)))
+        return false;
+      if (operand->kind == VIRCON_IR_OPERAND_MEMORY_REGISTER && operand->reg == VIRCON_IR_REGISTER_SP) {
+        int32_t displacement = operand->has_displacement ? operand->displacement : 0;
+        if (displacement < 0 || (uint32_t)displacement >= outgoing)
+          return false;
+      }
+      size_t slot = spill_index(operand, locals);
+      if (slot != SIZE_MAX) {
+        if (slot >= capacity)
+          return false;
+        used[slot] = true;
+      }
+    }
+  }
+  return true;
+}
+
+/* Retain local offsets and keep outgoing arguments relative to the resized
+ * SP. Only temporary words that still have native frame accesses are packed. */
+static size_t compact_frame_spills(VirconIrProgram *program, size_t reservation, size_t end) {
+  VirconIrNode *frame = &program->nodes[reservation];
+  uint32_t locals = frame->frame_local_words, outgoing = frame->frame_outgoing_words;
+  uint32_t old_words = frame->operands[1].immediate;
+  if ((uint64_t)locals + outgoing >= old_words || reservation < 2 || end - reservation < 4 ||
+      !frame_prologue(&program->nodes[reservation - 2]) ||
+      !register_move(&program->nodes[reservation - 1], VIRCON_IR_REGISTER_BP, VIRCON_IR_REGISTER_SP) ||
+      !register_move(&program->nodes[end - 3], VIRCON_IR_REGISTER_SP, VIRCON_IR_REGISTER_BP) ||
+      program->nodes[end - 2].kind != VIRCON_IR_NODE_INSTRUCTION ||
+      program->nodes[end - 2].opcode != VIRCON_IR_OPCODE_POP ||
+      program->nodes[end - 2].operands[0].kind != VIRCON_IR_OPERAND_REGISTER ||
+      program->nodes[end - 2].operands[0].reg != VIRCON_IR_REGISTER_BP)
+    return 0;
+  size_t capacity = old_words - locals - outgoing;
+  size_t first = reservation + 1, body_end = end - 3;
+  bool used[SPILL_SLOT_LIMIT] = {0};
+  if (capacity > SPILL_SLOT_LIMIT ||
+      !collect_spills(program->nodes + first, body_end - first, locals, outgoing, capacity, used))
+    return 0;
+  size_t mapping[SPILL_SLOT_LIMIT], kept = 0;
+  for (size_t i = 0; i < capacity; ++i)
+    if (used[i])
+      mapping[i] = kept++;
+  if (kept == capacity)
+    return 0;
+  for (size_t i = first; i < body_end; ++i) {
+    VirconIrNode *node = &program->nodes[i];
+    for (size_t j = 0; j < node->operand_count; ++j) {
+      VirconIrOperand *operand = &node->operands[j];
+      size_t slot = spill_index(operand, locals);
+      if (slot != SIZE_MAX)
+        operand->displacement += (int32_t)(slot - mapping[slot]);
+    }
+  }
+  frame->operands[1].immediate = locals + outgoing + (uint32_t)kept;
+  return capacity - kept;
+}
+
+size_t vircon_ir_compact_spills(VirconIrProgram *program) {
+  if (program->native_stack_observable)
+    return 0;
+  size_t reclaimed = 0;
+  for (size_t i = 0; i < program->count; ++i) {
+    if (!program->nodes[i].frame_reservation)
+      continue;
+    size_t end = frame_end(program, i);
+    if (end == 0)
+      break;
+    reclaimed += compact_frame_spills(program, i, end);
+    i = end - 1;
+  }
+  if (reclaimed == 0)
+    return 0;
+  size_t write = 0;
+  for (size_t i = 0; i < program->count; ++i) {
+    VirconIrNode *node = &program->nodes[i];
+    if (node->frame_reservation && node->operands[1].immediate == 0) {
+      dispose_node(node);
+      continue;
+    }
+    if (write != i) {
+      program->nodes[write] = *node;
+      memset(node, 0, sizeof(*node));
+    }
+    ++write;
+  }
+  program->count = write;
+  return reclaimed;
 }

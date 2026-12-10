@@ -105,7 +105,7 @@ foreach(level IN ITEMS 0 2)
   set(unmarked "${work}/unmarked-O${level}")
   set(extra_passes)
   if(level EQUAL 2)
-    set(extra_passes -fconstant-propagation -fdead-register-writes -fframe-trimming -fcall-clobbers)
+    set(extra_passes -fconstant-propagation -fdead-register-writes -fframe-trimming -fcall-clobbers -fspill-compaction)
   endif()
   run_checked("${TOOL}" ${extra_passes} -g0 "-O${level}" -g --input-optimization=locals --check-ir
     "--dump-ir=${marked}.ir" --dump-after=lowering "${work}/debug.wasm" -o "${marked}.asm")

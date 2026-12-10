@@ -227,6 +227,13 @@ usage from proven direct callees, including transitive calls. Use it with
 `-O2` or `-fscalar-allocation`. Recursive edges and unresolved callees use
 the conservative calling convention.
 
+`-fspill-compaction` packs surviving temporary slots after register
+allocation and cleanup. It preserves local offsets, outgoing arguments,
+and the BP frame chain. Compaction skips frames with unclassified stack
+accesses. Both frame-sizing passes retain the original layout for modules
+that import native RAM reads.
+`--stats` reports the sum of frame words reclaimed across the module.
+
 To inspect an intermediate stage, choose a new dump filename and a stage
 from `--list-passes`.
 

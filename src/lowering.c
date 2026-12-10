@@ -6205,7 +6205,12 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   if (!emit(&context, "  push BP") || !emit(&context, "  mov BP, SP"))
     goto done;
   size_t reservation = program->count;
-  if (!emit(&context, "  isub SP, %zu", frame_slots) || !initialize_function_locals(&context, local_words))
+  if (!emit(&context, "  isub SP, %zu", frame_slots))
+    goto done;
+  program->nodes[reservation].frame_reservation = true;
+  program->nodes[reservation].frame_local_words = (uint32_t)local_words;
+  program->nodes[reservation].frame_outgoing_words = (uint32_t)outgoing_slots;
+  if (!initialize_function_locals(&context, local_words))
     goto done;
   for (size_t i = function->param_count; i < context.local_alignment_count; ++i)
     if (local_value_type(function, (uint32_t)i) == WASM_VALUE_F32)
@@ -6228,7 +6233,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
     program->nodes[program->count - 1].debug_function_end = true;
   if (!emit_jump_tables(&context))
     goto done;
-  if (options != NULL && options->trim_frames) {
+  if (options != NULL && options->trim_frames && !program->native_stack_observable) {
     size_t trimmed = local_words + context.max_temp_depth + outgoing_slots;
     if (trimmed != 0)
       program->nodes[reservation].operands[1].immediate = (uint32_t)trimmed;
@@ -6311,11 +6316,11 @@ bool lower_module_to_vircon_ir(const ValidatedModule *validated, VirconIrProgram
   startup.memory_bytes = memory_bytes;
   for (index = 0; index < validated->module->function_count; ++index) {
     const WasmFunction *function = &validated->module->functions[index];
-    if (validated->reachable[index] && !function->is_import &&
-        expression_uses_kind(function->body, WASM_EXPR_MEMORY_GROW)) {
+    if (function->is_import && strcmp(function->import_name, "vircon_ram_read_word") == 0)
+      program->native_stack_observable = true;
+    if (!memory_can_grow && validated->reachable[index] && !function->is_import &&
+        expression_uses_kind(function->body, WASM_EXPR_MEMORY_GROW))
       memory_can_grow = true;
-      break;
-    }
   }
   startup.memory_can_grow = memory_can_grow;
   function_label(&startup, validated->entry, entry_label, sizeof(entry_label));

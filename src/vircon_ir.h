@@ -145,12 +145,16 @@ typedef struct VirconIrNode {
   bool debug_function_entry, debug_function_end;
   /* Nonzero only for the compiler prologue SETS that zeros BP-relative locals. */
   uint32_t frame_zero_words;
+  /* Emitted on a Wasm function's stack reservation. */
+  bool frame_reservation;
+  uint32_t frame_local_words, frame_outgoing_words;
 } VirconIrNode;
 
 /* Growable sequence of structured V32 IR nodes. */
 typedef struct VirconIrProgram {
   VirconIrNode *nodes;
   size_t count, capacity;
+  bool native_stack_observable;
 } VirconIrProgram;
 
 /* Initializes an empty program. */
@@ -178,6 +182,8 @@ void vircon_ir_eliminate_dead_frame_stores(VirconIrProgram *program);
 size_t vircon_ir_propagate_constants(VirconIrProgram *program);
 /* Removes dead moves into general registers after allocation. */
 size_t vircon_ir_eliminate_dead_register_writes(VirconIrProgram *program);
+/* Packs live spill slots and returns the total reservation words reclaimed. */
+size_t vircon_ir_compact_spills(VirconIrProgram *program);
 /* Checks instruction shape and references in the generated IR. */
 bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnostics *diagnostics);
 

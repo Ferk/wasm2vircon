@@ -133,6 +133,9 @@ the frame pointer.
 uses completed direct callee register summaries during scalar allocation.
 Use it with
 .BR \-O2 " or " \-fscalar-allocation .
+.B \-fspill-compaction
+packs temporary frame slots after register allocation and cleanup.
+It retains the frame pointer, local offsets and outgoing argument layout.
 .TP
 .BI "--input-optimization " PROFILE
 Select an explicit Binaryen input-pass profile:
@@ -182,7 +185,7 @@ Print statistics on standard error after successful translation.
 The summary counts reachable defined functions, target instructions before
 and after IR optimization, loads rewritten by CFG memory forwarding, dead
 frame stores removed, frame operands rewritten by scalar allocation,
-CFG constant rewrites, dead register writes removed and
+CFG constant rewrites, dead register writes removed, reclaimed frame words and
 assembly text bytes. Stage timings use host CPU milliseconds.
 .TP
 .B \-\-stats=json

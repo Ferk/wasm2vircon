@@ -291,6 +291,54 @@ done:
   return success;
 }
 
+static bool test_spill_compaction(Diagnostics *diagnostics) {
+  VirconIrProgram program = {0};
+  bool success = false;
+  if (!append_instruction(&program, diagnostics, "  push BP") ||
+      !append_instruction(&program, diagnostics, "  mov BP, SP") ||
+      !append_instruction(&program, diagnostics, "  isub SP, 8") ||
+      !append_instruction(&program, diagnostics, "  mov [BP-1], R0") ||
+      !append_instruction(&program, diagnostics, "  mov [BP-4], R2") ||
+      !append_instruction(&program, diagnostics, "  mov [BP-6], R3") ||
+      !append_instruction(&program, diagnostics, "  mov [SP+1], R2") ||
+      !append_instruction(&program, diagnostics, "  mov R0, [BP-6]") ||
+      !append_instruction(&program, diagnostics, "  mov SP, BP") ||
+      !append_instruction(&program, diagnostics, "  pop BP") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  program.nodes[2].frame_reservation = true;
+  program.nodes[2].frame_local_words = 2;
+  program.nodes[2].frame_outgoing_words = 2;
+  program.native_stack_observable = true;
+  if (vircon_ir_compact_spills(&program) != 0 || program.nodes[2].operands[1].immediate != 8)
+    goto done;
+  program.native_stack_observable = false;
+  if (vircon_ir_compact_spills(&program) != 2 || program.nodes[2].operands[1].immediate != 6 ||
+      program.nodes[3].operands[0].displacement != -1 || program.nodes[4].operands[0].displacement != -3 ||
+      program.nodes[5].operands[0].displacement != -4 || program.nodes[6].operands[0].displacement != 1 ||
+      program.nodes[7].operands[1].displacement != -4 || vircon_ir_compact_spills(&program) != 0)
+    goto done;
+
+  vircon_ir_dispose(&program);
+  if (!append_instruction(&program, diagnostics, "  push BP") ||
+      !append_instruction(&program, diagnostics, "  mov BP, SP") ||
+      !append_instruction(&program, diagnostics, "  isub SP, 8") ||
+      !append_instruction(&program, diagnostics, "  mov R0, BP") ||
+      !append_instruction(&program, diagnostics, "  mov SP, BP") ||
+      !append_instruction(&program, diagnostics, "  pop BP") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  program.nodes[2].frame_reservation = true;
+  if (vircon_ir_compact_spills(&program) != 0)
+    goto done;
+  program.nodes[3].operands[1].reg = VIRCON_IR_REGISTER_R1;
+  success = vircon_ir_compact_spills(&program) == 8 && program.count == 6 &&
+            program.nodes[2].opcode == VIRCON_IR_OPCODE_MOV && program.nodes[2].operands[0].reg == VIRCON_IR_REGISTER_R0;
+done:
+  vircon_ir_dispose(&program);
+  return success;
+}
+
 /* Verifies that generated target operations become structured, typed nodes. */
 int main(void) {
   Diagnostics diagnostics;
@@ -308,7 +356,7 @@ int main(void) {
   diagnostics_init(&diagnostics, diagnostic_stream);
   if (!test_scalar_allocation(&diagnostics) || !test_cfg_memory_merges(&diagnostics) ||
       !test_constant_propagation(&diagnostics) || !test_dead_register_writes(&diagnostics) ||
-      !test_direct_call_clobbers(&diagnostics)) {
+      !test_direct_call_clobbers(&diagnostics) || !test_spill_compaction(&diagnostics)) {
     fclose(diagnostic_stream);
     return 26;
   }

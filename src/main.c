@@ -36,6 +36,7 @@ typedef enum OptimizationPass {
   PASS_CALL_CLOBBERS,
   PASS_CONSTANT_PROPAGATION,
   PASS_DEAD_REGISTER_WRITES,
+  PASS_SPILL_COMPACTION,
   PASS_COUNT
 } OptimizationPass;
 
@@ -54,6 +55,7 @@ static const struct {
   [PASS_CALL_CLOBBERS] = {"call-clobbers", PASS_EXPLICIT_ONLY},
   [PASS_CONSTANT_PROPAGATION] = {"constant-propagation", PASS_EXPLICIT_ONLY},
   [PASS_DEAD_REGISTER_WRITES] = {"dead-register-writes", PASS_EXPLICIT_ONLY},
+  [PASS_SPILL_COMPACTION] = {"spill-compaction", PASS_EXPLICIT_ONLY},
 };
 
 typedef enum IrStage {
@@ -65,6 +67,7 @@ typedef enum IrStage {
   IR_CONSTANT_PROPAGATION,
   IR_FINAL_CLEANUP,
   IR_DEAD_REGISTER_WRITES,
+  IR_SPILL_COMPACTION,
   IR_FINAL,
   IR_STAGE_COUNT
 } IrStage;
@@ -78,6 +81,7 @@ static const char *ir_stage_name(IrStage stage) {
   case IR_SCALAR_ALLOCATION: return optimization_passes[PASS_SCALAR_ALLOCATION].name;
   case IR_CONSTANT_PROPAGATION: return optimization_passes[PASS_CONSTANT_PROPAGATION].name;
   case IR_DEAD_REGISTER_WRITES: return optimization_passes[PASS_DEAD_REGISTER_WRITES].name;
+  case IR_SPILL_COMPACTION: return optimization_passes[PASS_SPILL_COMPACTION].name;
   case IR_FINAL_CLEANUP: return "final-cleanup";
   case IR_FINAL: return "final";
   default: return "";
@@ -114,6 +118,9 @@ static bool inspect_ir(IrInspection *inspection, const VirconIrProgram *program,
         return false;
     }
     snapshot->nodes[i].frame_zero_words = node->frame_zero_words;
+    snapshot->nodes[i].frame_reservation = node->frame_reservation;
+    snapshot->nodes[i].frame_local_words = node->frame_local_words;
+    snapshot->nodes[i].frame_outgoing_words = node->frame_outgoing_words;
     snapshot->nodes[i].debug_file = node->debug_file;
     snapshot->nodes[i].debug_line = node->debug_line;
     snapshot->nodes[i].debug_column = node->debug_column;
@@ -145,7 +152,7 @@ typedef struct CompileStats {
   size_t reachable_functions;
   size_t instructions_before, instructions_after;
   size_t forwarded_loads, removed_frame_stores, allocated_operands;
-  size_t constant_rewrites, removed_register_writes;
+  size_t constant_rewrites, removed_register_writes, compacted_frame_words;
   double times_ms[5];
 } CompileStats;
 
@@ -186,10 +193,10 @@ static void print_stats(StatsFormat format, const CompileStats *stats, const cha
            "\"instructions_before\":%zu,\"instructions_after\":%zu,"
            "\"forwarded_loads\":%zu,\"removed_frame_stores\":%zu,"
            "\"allocated_frame_operands\":%zu,\"constant_rewrites\":%zu,"
-           "\"removed_register_writes\":%zu,\"assembly_bytes\":",
+           "\"removed_register_writes\":%zu,\"compacted_frame_words\":%zu,\"assembly_bytes\":",
            stats->reachable_functions, stats->instructions_before, stats->instructions_after,
            stats->forwarded_loads, stats->removed_frame_stores, stats->allocated_operands,
-           stats->constant_rewrites, stats->removed_register_writes);
+           stats->constant_rewrites, stats->removed_register_writes, stats->compacted_frame_words);
     if (have_size)
       printf("%" PRIdMAX, (intmax_t)file.st_size);
     else
@@ -203,6 +210,8 @@ static void print_stats(StatsFormat format, const CompileStats *stats, const cha
             stats->forwarded_loads, stats->removed_frame_stores, stats->allocated_operands);
     fprintf(stderr, "wasm2vircon: stats: %zu CFG constant rewrites, %zu dead register writes removed\n",
             stats->constant_rewrites, stats->removed_register_writes);
+    fprintf(stderr, "wasm2vircon: stats: %zu stack words reclaimed by spill compaction\n",
+            stats->compacted_frame_words);
     if (have_size)
       fprintf(stderr, "wasm2vircon: stats: %" PRIdMAX " assembly bytes\n", (intmax_t)file.st_size);
     else
@@ -709,6 +718,10 @@ int main(int argc, char **argv) {
   if (passes[PASS_DEAD_REGISTER_WRITES])
     stats.removed_register_writes = vircon_ir_eliminate_dead_register_writes(&program);
   if (!inspect_ir(&inspection, &program, IR_DEAD_REGISTER_WRITES, &diagnostics))
+    goto done;
+  if (passes[PASS_SPILL_COMPACTION])
+    stats.compacted_frame_words = vircon_ir_compact_spills(&program);
+  if (!inspect_ir(&inspection, &program, IR_SPILL_COMPACTION, &diagnostics))
     goto done;
   if (stats_format != STATS_NONE) {
     stats.times_ms[3] = cpu_time_ms();
