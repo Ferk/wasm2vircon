@@ -113,7 +113,7 @@ static bool test_scalar_allocation(Diagnostics *diagnostics) {
       !append_instruction(&program, diagnostics, "  mov R0, [BP-1]") ||
       !append_instruction(&program, diagnostics, "  ret"))
     goto done;
-  vircon_ir_allocate_scalars(&program);
+  vircon_ir_allocate_scalars(&program, false);
   if (program.nodes[3].operands[0].kind != VIRCON_IR_OPERAND_REGISTER ||
       program.nodes[10].operands[1].kind != VIRCON_IR_OPERAND_REGISTER ||
       program.nodes[3].operands[0].reg != program.nodes[10].operands[1].reg)
@@ -126,7 +126,7 @@ static bool test_scalar_allocation(Diagnostics *diagnostics) {
       !append_instruction(&program, diagnostics, "  mov R0, [BP-1]") ||
       !append_instruction(&program, diagnostics, "  ret"))
     goto done;
-  vircon_ir_allocate_scalars(&program);
+  vircon_ir_allocate_scalars(&program, false);
   if (program.nodes[1].operands[0].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER ||
       program.nodes[3].operands[1].kind != VIRCON_IR_OPERAND_MEMORY_REGISTER)
     goto done;
@@ -151,7 +151,7 @@ static bool test_scalar_allocation(Diagnostics *diagnostics) {
   if (!append_instruction(&program, diagnostics, "  out GPU_DrawingPointX, R8") ||
       !append_instruction(&program, diagnostics, "  ret"))
     goto done;
-  vircon_ir_allocate_scalars(&program);
+  vircon_ir_allocate_scalars(&program, false);
   size_t colored = 0, spilled = 0;
   for (size_t i = 2; i < 22; ++i) {
     const VirconIrOperand *operand = &program.nodes[i].operands[0];
@@ -164,6 +164,56 @@ static bool test_scalar_allocation(Diagnostics *diagnostics) {
     }
   }
   success = colored != 0 && spilled != 0;
+done:
+  vircon_ir_dispose(&program);
+  return success;
+}
+
+/* The middle callee's allocation adds a register write. Its caller must see
+ * that write as well as the leaf's transitive clobber. */
+static bool test_direct_call_clobbers(Diagnostics *diagnostics) {
+  VirconIrProgram program = {0};
+  bool success = false;
+  for (size_t frame = 0; frame < 3; ++frame) {
+    const char *names[] = {"__caller", "__middle", "__leaf"};
+    if (!vircon_ir_append_label(&program, names[frame], diagnostics) ||
+        !append_instruction(&program, diagnostics, "  push BP") ||
+        !append_instruction(&program, diagnostics, "  mov BP, SP"))
+      goto done;
+    if (frame == 2) {
+      if (!append_instruction(&program, diagnostics, "  mov R7, 42"))
+        goto done;
+    } else if (!append_instruction(&program, diagnostics, "  mov [BP-1], R2") ||
+               !append_instruction(&program, diagnostics, frame == 0 ? "  call __middle" : "  call __leaf") ||
+               !append_instruction(&program, diagnostics, "  mov R0, [BP-1]"))
+      goto done;
+    if (!append_instruction(&program, diagnostics, "  mov SP, BP") ||
+        !append_instruction(&program, diagnostics, "  pop BP") ||
+        !append_instruction(&program, diagnostics, "  ret"))
+      goto done;
+  }
+  if (vircon_ir_allocate_scalars(&program, false) != 0 ||
+      vircon_ir_allocate_scalars(&program, true) != 4)
+    goto done;
+  const VirconIrOperand *caller = &program.nodes[3].operands[0];
+  const VirconIrOperand *middle = &program.nodes[12].operands[0];
+  if (caller->kind != VIRCON_IR_OPERAND_REGISTER || middle->kind != VIRCON_IR_OPERAND_REGISTER ||
+      caller->reg == middle->reg || caller->reg == VIRCON_IR_REGISTER_R7 ||
+      middle->reg == VIRCON_IR_REGISTER_R7)
+    goto done;
+
+  vircon_ir_dispose(&program);
+  if (!vircon_ir_append_label(&program, "__self", diagnostics) ||
+      !append_instruction(&program, diagnostics, "  push BP") ||
+      !append_instruction(&program, diagnostics, "  mov BP, SP") ||
+      !append_instruction(&program, diagnostics, "  mov [BP-1], R2") ||
+      !append_instruction(&program, diagnostics, "  call __self") ||
+      !append_instruction(&program, diagnostics, "  mov R0, [BP-1]") ||
+      !append_instruction(&program, diagnostics, "  mov SP, BP") ||
+      !append_instruction(&program, diagnostics, "  pop BP") ||
+      !append_instruction(&program, diagnostics, "  ret"))
+    goto done;
+  success = vircon_ir_allocate_scalars(&program, true) == 0;
 done:
   vircon_ir_dispose(&program);
   return success;
@@ -257,7 +307,8 @@ int main(void) {
     return 1;
   diagnostics_init(&diagnostics, diagnostic_stream);
   if (!test_scalar_allocation(&diagnostics) || !test_cfg_memory_merges(&diagnostics) ||
-      !test_constant_propagation(&diagnostics) || !test_dead_register_writes(&diagnostics)) {
+      !test_constant_propagation(&diagnostics) || !test_dead_register_writes(&diagnostics) ||
+      !test_direct_call_clobbers(&diagnostics)) {
     fclose(diagnostic_stream);
     return 26;
   }

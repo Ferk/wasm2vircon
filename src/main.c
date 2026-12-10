@@ -32,6 +32,8 @@ typedef enum OptimizationPass {
   PASS_MEMORY_FORWARDING,
   PASS_DEAD_FRAME_STORES,
   PASS_SCALAR_ALLOCATION,
+  PASS_FRAME_TRIMMING,
+  PASS_CALL_CLOBBERS,
   PASS_CONSTANT_PROPAGATION,
   PASS_DEAD_REGISTER_WRITES,
   PASS_COUNT
@@ -48,6 +50,8 @@ static const struct {
   [PASS_MEMORY_FORWARDING] = {"memory-forwarding", 2},
   [PASS_DEAD_FRAME_STORES] = {"dead-frame-stores", 2},
   [PASS_SCALAR_ALLOCATION] = {"scalar-allocation", 2},
+  [PASS_FRAME_TRIMMING] = {"frame-trimming", PASS_EXPLICIT_ONLY},
+  [PASS_CALL_CLOBBERS] = {"call-clobbers", PASS_EXPLICIT_ONLY},
   [PASS_CONSTANT_PROPAGATION] = {"constant-propagation", PASS_EXPLICIT_ONLY},
   [PASS_DEAD_REGISTER_WRITES] = {"dead-register-writes", PASS_EXPLICIT_ONLY},
 };
@@ -652,6 +656,7 @@ int main(int argc, char **argv) {
   if (lowering_options.optimization_remarks)
     diagnostics_note(&diagnostics, "optimization: input profile=%s", input_optimization_name);
   lowering_options.disable_loop_versioning = !passes[PASS_LOOP_VERSIONING];
+  lowering_options.trim_frames = passes[PASS_FRAME_TRIMMING];
   if (verbose) {
     diagnostics_note(&diagnostics, "backend passes: -O%d with the following settings", optimization_level);
     for (size_t pass = 0; pass < PASS_COUNT; ++pass)
@@ -690,7 +695,7 @@ int main(int argc, char **argv) {
   if (!inspect_ir(&inspection, &program, IR_DEAD_FRAME_STORES, &diagnostics))
     goto done;
   if (passes[PASS_SCALAR_ALLOCATION])
-    stats.allocated_operands = vircon_ir_allocate_scalars(&program);
+    stats.allocated_operands = vircon_ir_allocate_scalars(&program, passes[PASS_CALL_CLOBBERS]);
   if (!inspect_ir(&inspection, &program, IR_SCALAR_ALLOCATION, &diagnostics))
     goto done;
   if (passes[PASS_CONSTANT_PROPAGATION])

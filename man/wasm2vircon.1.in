@@ -126,6 +126,13 @@ The
 .BR constant-propagation " and " dead-register-writes
 passes are opt-in. Enable them with
 .BR \-fconstant-propagation " and " \-fdead-register-writes .
+.B \-fframe-trimming
+limits compiler temporary stack space to the observed peak and retains
+the frame pointer.
+.B \-fcall-clobbers
+uses completed direct callee register summaries during scalar allocation.
+Use it with
+.BR \-O2 " or " \-fscalar-allocation .
 .TP
 .BI "--input-optimization " PROFILE
 Select an explicit Binaryen input-pass profile:

@@ -171,7 +171,7 @@ void vircon_ir_optimize_local(VirconIrProgram *program);
 /* Forwards proven linear-memory values and returns the number of loads rewritten. */
 size_t vircon_ir_forward_memory(VirconIrProgram *program);
 /* Colors scalar frame slots and returns the number of operands rewritten. */
-size_t vircon_ir_allocate_scalars(VirconIrProgram *program);
+size_t vircon_ir_allocate_scalars(VirconIrProgram *program, bool analyze_calls);
 /* Removes frame stores proven dead by compiler-owned control-flow liveness. */
 void vircon_ir_eliminate_dead_frame_stores(VirconIrProgram *program);
 /* Folds proven integer constants across control-flow joins. */

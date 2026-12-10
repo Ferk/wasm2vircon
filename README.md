@@ -209,7 +209,7 @@ An explicit `-fPASS` or `-fno-PASS` takes precedence over the preset
 regardless of order. When a switch is repeated for the same pass, the last
 setting wins. The last `-O` flag selects the preset.
 
-Two native IR passes are available as opt-in switches for comparing output:
+These opt-in backend switches can be used to compare output:
 
 ```sh
 wasm2vircon game.wasm -O2 -fconstant-propagation -fdead-register-writes --stats
@@ -219,6 +219,13 @@ wasm2vircon game.wasm -O2 -fconstant-propagation -fdead-register-writes --stats
 joins and folds proven branches and arithmetic. `dead-register-writes`
 removes unused register moves after allocation and final local cleanup.
 The statistics report transformations from both passes.
+
+`-fframe-trimming` reserves stack space for the temporary slots lowering
+actually uses. It retains the frame pointer for incoming arguments and
+debugger backtraces. `-fcall-clobbers` gives scalar allocation register
+usage from proven direct callees, including transitive calls. Use it with
+`-O2` or `-fscalar-allocation`. Recursive edges and unresolved callees use
+the conservative calling convention.
 
 To inspect an intermediate stage, choose a new dump filename and a stage
 from `--list-passes`.

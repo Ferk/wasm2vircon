@@ -1035,6 +1035,8 @@ typedef struct IrCfg {
   size_t (*successors)[2];
   size_t *successor_counts, *predecessor_offsets, *predecessors;
   bool *roots;
+  IrLabelEntry *labels;
+  size_t label_count;
 } IrCfg;
 
 static void dispose_ir_cfg(IrCfg *cfg) {
@@ -1043,6 +1045,7 @@ static void dispose_ir_cfg(IrCfg *cfg) {
   free(cfg->predecessor_offsets);
   free(cfg->predecessors);
   free(cfg->roots);
+  free(cfg->labels);
   memset(cfg, 0, sizeof(*cfg));
 }
 
@@ -1109,6 +1112,9 @@ static bool build_ir_cfg(const VirconIrProgram *program, IrCfg *cfg) {
     if (indirect && program->nodes[i].kind == VIRCON_IR_NODE_LABEL)
       cfg->roots[i] = true;
   }
+  cfg->labels = labels;
+  cfg->label_count = label_count;
+  labels = NULL;
   success = true;
 done:
   free(labels);
@@ -1446,11 +1452,62 @@ static bool scalar_unknown_memory(const VirconIrOperand *operand) {
          operand->reg != VIRCON_IR_REGISTER_BP && operand->reg != VIRCON_IR_REGISTER_SP;
 }
 
+typedef struct NativeFrame {
+  size_t first, end, next;
+  struct NativeFrame *parent;
+  uint32_t reads, writes;
+  bool started, summarized;
+} NativeFrame;
+
+typedef struct NativeFrames {
+  NativeFrame *items;
+  size_t count;
+} NativeFrames;
+
+static size_t skip_labels(const VirconIrProgram *program, size_t index) {
+  while (index < program->count && program->nodes[index].kind == VIRCON_IR_NODE_LABEL)
+    ++index;
+  return index;
+}
+
+static NativeFrame *direct_callee_frame(const VirconIrProgram *program, const IrCfg *cfg,
+                                        const NativeFrames *frames, const VirconIrNode *node) {
+  size_t target;
+  if (frames == NULL || node->kind != VIRCON_IR_NODE_INSTRUCTION || node->opcode != VIRCON_IR_OPCODE_CALL ||
+      node->operand_count != 1 || node->operands[0].kind != VIRCON_IR_OPERAND_SYMBOL ||
+      !find_ir_label(cfg->labels, cfg->label_count, node->operands[0].symbol, &target))
+    return NULL;
+  target = skip_labels(program, target);
+  size_t lo = 0, hi = frames->count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (frames->items[mid].first < target)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo < frames->count && frames->items[lo].first == target ? &frames->items[lo] : NULL;
+}
+
+static void register_use_def_with_callees(const VirconIrProgram *program, const IrCfg *cfg,
+                                          const NativeFrames *frames, const VirconIrNode *node,
+                                          uint32_t *use, uint32_t *definition) {
+  const NativeFrame *callee = direct_callee_frame(program, cfg, frames, node);
+  if (callee == NULL || !callee->summarized) {
+    register_use_def(node, use, definition);
+    return;
+  }
+  uint32_t sp = UINT32_C(1) << VIRCON_IR_REGISTER_SP;
+  *use = callee->reads | sp;
+  *definition = callee->writes | sp;
+}
+
 /* Allocate one native frame. A frame word is a mutable virtual scalar, not an
  * SSA definition: all reaching assignments use the same allocated register.
  * Stack words left uncolored are the spills, retaining their original loads
  * and stores. This needs no edge copies or changes to the calling convention. */
-static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, size_t first, size_t end) {
+static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, size_t first, size_t end,
+                                    const NativeFrames *frames) {
   size_t rewritten = 0;
   int32_t slots[FRAME_LIVENESS_SLOT_LIMIT];
   bool eligible[FRAME_LIVENESS_SLOT_LIMIT];
@@ -1506,7 +1563,7 @@ static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, 
     goto done;
   for (size_t i = 0; i < count; ++i) {
     const VirconIrNode *node = &program->nodes[first + i];
-    register_use_def(node, &reg_uses[i], &reg_definitions[i]);
+    register_use_def_with_callees(program, cfg, frames, node, &reg_uses[i], &reg_definitions[i]);
     for (size_t j = 0; j < node->operand_count; ++j) {
       const VirconIrOperand *operand = &node->operands[j];
       int32_t slot;
@@ -1646,29 +1703,115 @@ done:
   return rewritten;
 }
 
-/* Compiler frames have an explicit PUSH BP prologue and one shared RET.
- * Analyze each invocation independently so unrelated functions' BP-relative
- * words never become the same virtual scalar. */
-size_t vircon_ir_allocate_scalars(VirconIrProgram *program) {
+static bool frame_prologue(const VirconIrNode *node) {
+  return node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_PUSH &&
+         node->operand_count == 1 && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
+         node->operands[0].reg == VIRCON_IR_REGISTER_BP;
+}
+
+/* Compiler frames share a single RET. Jump tables are emitted after it. */
+static size_t frame_end(const VirconIrProgram *program, size_t first) {
+  for (size_t i = first + 1; i < program->count; ++i)
+    if (program->nodes[i].kind == VIRCON_IR_NODE_INSTRUCTION && program->nodes[i].opcode == VIRCON_IR_OPCODE_RET)
+      return i + 1;
+  return 0;
+}
+
+static size_t allocate_frames(VirconIrProgram *program, const IrCfg *cfg) {
   size_t rewritten = 0;
+  for (size_t i = 0; i < program->count; ++i) {
+    if (!frame_prologue(&program->nodes[i]))
+      continue;
+    size_t end = frame_end(program, i);
+    if (end == 0)
+      break;
+    rewritten += allocate_scalar_frame(program, cfg, i, end, NULL);
+    i = end - 1;
+  }
+  return rewritten;
+}
+
+/* Summarize the allocated body, including any registers introduced by
+ * coloring. Unknown transfers and callees retain the full ABI fallback. */
+static void summarize_frame(const VirconIrProgram *program, const IrCfg *cfg, const NativeFrames *frames,
+                            NativeFrame *frame) {
+  for (size_t i = frame->first; i < frame->end; ++i) {
+    const VirconIrNode *node = &program->nodes[i];
+    uint32_t use, definition;
+    register_use_def_with_callees(program, cfg, frames, node, &use, &definition);
+    frame->reads |= use;
+    frame->writes |= definition;
+    if (node->kind == VIRCON_IR_NODE_INSTRUCTION && node->opcode == VIRCON_IR_OPCODE_JMP &&
+        node->operands[0].kind != VIRCON_IR_OPERAND_SYMBOL) {
+      frame->reads = frame->writes = ALL_IR_REGISTERS;
+      break;
+    }
+    for (size_t edge = 0; edge < cfg->successor_counts[i]; ++edge) {
+      size_t target = cfg->successors[i][edge];
+      if (target >= frame->first && target < frame->end)
+        continue;
+      target = skip_labels(program, target);
+      /* Bounds checks commonly jump to the shared, nonreturning HLT. */
+      if (target >= program->count || program->nodes[target].kind != VIRCON_IR_NODE_INSTRUCTION ||
+          program->nodes[target].opcode != VIRCON_IR_OPCODE_HLT) {
+        frame->reads = frame->writes = ALL_IR_REGISTERS;
+        frame->summarized = true;
+        return;
+      }
+    }
+  }
+  frame->summarized = true;
+}
+
+static size_t allocate_frames_with_callees(VirconIrProgram *program, const IrCfg *cfg) {
+  size_t capacity = 0, rewritten = 0;
+  for (size_t i = 0; i < program->count; ++i)
+    capacity += frame_prologue(&program->nodes[i]);
+  if (capacity == 0)
+    return 0;
+  NativeFrames frames = {.items = calloc(capacity, sizeof(*frames.items))};
+  if (frames.items == NULL)
+    return allocate_frames(program, cfg);
+  for (size_t i = 0; i < program->count; ++i) {
+    if (!frame_prologue(&program->nodes[i]))
+      continue;
+    size_t end = frame_end(program, i);
+    if (end == 0)
+      break;
+    frames.items[frames.count++] = (NativeFrame){.first = i, .end = end, .next = i};
+    i = end - 1;
+  }
+  /* Process callees before callers without recursing on the host stack.
+   * Calls back into a pending frame use the conservative ABI. */
+  for (size_t i = 0; i < frames.count; ++i) {
+    NativeFrame *frame = &frames.items[i];
+    if (frame->started)
+      continue;
+    frame->started = true;
+    while (frame != NULL) {
+      if (frame->next < frame->end) {
+        NativeFrame *callee = direct_callee_frame(program, cfg, &frames, &program->nodes[frame->next++]);
+        if (callee != NULL && !callee->started) {
+          callee->parent = frame;
+          callee->started = true;
+          frame = callee;
+        }
+        continue;
+      }
+      rewritten += allocate_scalar_frame(program, cfg, frame->first, frame->end, &frames);
+      summarize_frame(program, cfg, &frames, frame);
+      frame = frame->parent;
+    }
+  }
+  free(frames.items);
+  return rewritten;
+}
+
+size_t vircon_ir_allocate_scalars(VirconIrProgram *program, bool analyze_calls) {
   IrCfg cfg;
   if (!build_ir_cfg(program, &cfg))
     return 0;
-  for (size_t i = 0; i < program->count; ++i) {
-    const VirconIrNode *node = &program->nodes[i];
-    if (node->kind != VIRCON_IR_NODE_INSTRUCTION || node->opcode != VIRCON_IR_OPCODE_PUSH ||
-        node->operand_count != 1 || node->operands[0].kind != VIRCON_IR_OPERAND_REGISTER ||
-        node->operands[0].reg != VIRCON_IR_REGISTER_BP)
-      continue;
-    size_t end = i + 1;
-    while (end < program->count && !(program->nodes[end].kind == VIRCON_IR_NODE_INSTRUCTION &&
-                                    program->nodes[end].opcode == VIRCON_IR_OPCODE_RET))
-      ++end;
-    if (end == program->count)
-      break;
-    rewritten += allocate_scalar_frame(program, &cfg, i, end + 1);
-    i = end;
-  }
+  size_t rewritten = analyze_calls ? allocate_frames_with_callees(program, &cfg) : allocate_frames(program, &cfg);
   dispose_ir_cfg(&cfg);
   return rewritten;
 }

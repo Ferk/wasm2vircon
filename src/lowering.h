@@ -9,6 +9,7 @@ typedef struct LoweringOptions {
   bool emit_debug;
   bool optimization_remarks;
   bool disable_loop_versioning;
+  bool trim_frames;
 } LoweringOptions;
 /* Lowers one validated module without exposing Binaryen to the backend. */
 bool lower_module_to_vircon_ir(const ValidatedModule *module, VirconIrProgram *program,

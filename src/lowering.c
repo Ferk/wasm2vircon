@@ -168,7 +168,7 @@ typedef struct Context {
   size_t target_count, target_capacity;
   JumpTable *jump_tables;
   size_t jump_table_count, jump_table_capacity;
-  unsigned next_label, temp_depth;
+  unsigned next_label, temp_depth, max_temp_depth;
   char return_label[64];
   uint32_t memory_bytes;
   bool memory_can_grow;
@@ -523,12 +523,14 @@ static size_t outgoing_call_slots(const WasmModule *module, const WasmExpr *expr
 /* Reserves one compiler-managed word below the current function's locals. */
 static int temp_slots(Context *context, unsigned words) {
   unsigned first;
-  if (words == 0 || context->temp_depth > TEMP_SLOTS - words) {
+  if (words == 0 || words > TEMP_SLOTS || context->temp_depth > TEMP_SLOTS - words) {
     diagnostics_error(context->diagnostics, "expression nesting exceeds VirconWasm v1 temporary-slot limit");
     return 0;
   }
   first = context->temp_depth + 1;
   context->temp_depth += words;
+  if (context->temp_depth > context->max_temp_depth)
+    context->max_temp_depth = context->temp_depth;
   return -(int)(local_storage_words(context->function) + first);
 }
 /* Reserves one compiler-managed word below the current function's locals. */
@@ -6200,8 +6202,10 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
     } else if (function->source_file != NULL)
       diagnostics_note(diagnostics, "[debug-info] source location for %s cannot be encoded in V32DBG", label);
   }
-  if (!emit(&context, "  push BP") || !emit(&context, "  mov BP, SP") ||
-      !emit(&context, "  isub SP, %zu", frame_slots) || !initialize_function_locals(&context, local_words))
+  if (!emit(&context, "  push BP") || !emit(&context, "  mov BP, SP"))
+    goto done;
+  size_t reservation = program->count;
+  if (!emit(&context, "  isub SP, %zu", frame_slots) || !initialize_function_locals(&context, local_words))
     goto done;
   for (size_t i = function->param_count; i < context.local_alignment_count; ++i)
     if (local_value_type(function, (uint32_t)i) == WASM_VALUE_F32)
@@ -6224,6 +6228,21 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
     program->nodes[program->count - 1].debug_function_end = true;
   if (!emit_jump_tables(&context))
     goto done;
+  if (options != NULL && options->trim_frames) {
+    size_t trimmed = local_words + context.max_temp_depth + outgoing_slots;
+    if (trimmed != 0)
+      program->nodes[reservation].operands[1].immediate = (uint32_t)trimmed;
+    else {
+      /* The provisional subtraction owns no strings. Keep the BP prologue
+       * and epilogue for the debugger and the incoming argument layout. */
+      --program->count;
+      memmove(&program->nodes[reservation], &program->nodes[reservation + 1],
+              (program->count - reservation) * sizeof(*program->nodes));
+    }
+    if (context.optimization_remarks && trimmed < frame_slots)
+      diagnostics_note(diagnostics, "optimization: function '%s': stack frame %zu -> %zu words",
+          function->diagnostic_name != NULL ? function->diagnostic_name : function->name, frame_slots, trimmed);
+  }
   if (context.optimization_remarks && (context.direct_conditions != 0 || context.safe_conversions != 0))
     diagnostics_note(diagnostics, "optimization: function '%s': direct-condition rewrites=%zu, safe CFI conversions=%zu",
         function->diagnostic_name != NULL ? function->diagnostic_name : function->name,
