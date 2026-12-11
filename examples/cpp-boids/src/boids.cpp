@@ -1,7 +1,9 @@
 // Flocking state, simulation and flock rendering for the C++ boids demo.
 #include <vircon.h>
 
+#include "boids.h"
 #include "boids.hpp"
+#include "workload.h"
 
 namespace {
 
@@ -189,3 +191,17 @@ void set_boid_count(int count) {
 int get_boid_count() { return boids::count(); }
 void update_boids() { boids::update(); }
 void draw_boids() { boids::draw(); }
+
+/* Register the workload's presentation, controls, and timed cases. */
+const Workload boids_workload = {
+    .name = "Boids",
+    .parameter_label = "Count:",
+    .vertical_step = 10,
+    .hud_first = 0,
+    .tour_values = {10, 50},
+    .reset = reset_boids,
+    .get_parameter = get_boid_count,
+    .set_parameter = set_boid_count,
+    .update = update_boids,
+    .draw = draw_boids,
+};

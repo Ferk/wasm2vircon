@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream per-case measurements from the C benchmark's v32sim checkpoints."""
+"""Stream per-case measurements from Boidmark v32sim checkpoints."""
 
 import argparse
 import csv
@@ -8,7 +8,7 @@ import struct
 import subprocess
 import sys
 
-CASES = ("Boids", "Boids", "BunnyMark", "BunnyMark", "Alpha Swarm", "Alpha Swarm")
+WORKLOADS = ("Boids", "BunnyMark", "Alpha Swarm", "Tilemap")
 VALUE = re.compile(r"^0x(203|207|208|209)/[dDxX]:\s*(0x[0-9a-fA-F]+|[0-9]+)")
 
 
@@ -25,20 +25,16 @@ def main():
     parser.add_argument("--frame-stats", required=True)
     args = parser.parse_args()
 
-    commands = ["gamepad0 connect", "gamepad0 start", "watch/d GPU_DrawingPointY >= 1001"]
-    for _ in CASES:
-        commands.extend(("continue", "print/d GPU_DrawingPointX", "print/X GPU_MultiplyColor", "print/X GPU_DrawingScaleX",
-                         "print/d GPU_DrawingPointY"))
-    commands.extend(("watch GPU_DrawingPointY == 6", "continue", "print/d GPU_DrawingPointX",
-                     "print/d GPU_DrawingPointY", "quit"))
+    checkpoint = "continue\nprint/d GPU_DrawingPointX\nprint/X GPU_MultiplyColor\n"
+    checkpoint += "print/X GPU_DrawingScaleX\nprint/d GPU_DrawingPointY\n"
     command = [args.simulator, "--batch", "--no-debug", "--errorcheck", "--exit-status",
                "--fast", "--frame-stats=" + args.frame_stats,
                "--fixed-clock", "--seed=1", "--max-frames=10000", "--biosfile", args.bios,
                "--entry-point", "0x10000004", "--profile-out=" + args.profile, args.rom]
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, bufsize=1)
-    process.stdin.write("\n".join(commands) + "\n")
-    process.stdin.close()
+    process.stdin.write("gamepad0 connect\ngamepad0 start\nwatch/d GPU_DrawingPointY >= 1200\n" + checkpoint)
+    process.stdin.flush()
     values = {}
     completed = 0
     finished = False
@@ -59,19 +55,19 @@ def main():
             values[port] = int(value, 0)
             if port != "208":
                 continue
-            if completed == len(CASES):
-                if values.get("207") != checksum % 997 or values["208"] != len(CASES):
+            marker = values["208"]
+            if marker >= 1300:
+                if completed == 0 or marker != 1300 + completed or values.get("207") != checksum % 997:
                     raise RuntimeError("benchmark completion marker did not match")
                 finished = True
-                values.clear()
+                process.stdin.write("quit\n")
+                process.stdin.close()
                 continue
-            if completed >= len(CASES) or set(values) != {"203", "207", "208", "209"}:
+            if set(values) != {"203", "207", "208", "209"} or marker < 1200 or not 0 <= values["207"] < 1000:
                 raise RuntimeError("unexpected simulator checkpoint")
-            name = CASES[completed]
-            marker = values["208"] - 1001
-            count = values["207"] + (marker // len(CASES)) * 1000
-            if marker < 0 or marker % len(CASES) != completed or not 0 <= values["207"] < 1000:
-                raise RuntimeError("benchmark case did not match the expected sequence")
+            workload, thousands = divmod(marker - 1200, 10)
+            name = WORKLOADS[workload] if workload < len(WORKLOADS) else f"Workload {workload}"
+            count = values["207"] + thousands * 1000
             checksum += (completed + 1) * (count + 1)
             packed = values["203"]
             fps = struct.unpack("<f", struct.pack("<I", values["209"]))[0]
@@ -83,11 +79,13 @@ def main():
                 result_file.flush()
             completed += 1
             values.clear()
+            process.stdin.write(checkpoint)
+            process.stdin.flush()
     status = process.wait()
     if result_file:
         result_file.close()
-    if status != 0 or completed != len(CASES) or not finished:
-        raise RuntimeError(f"v32sim exited with status {status} after {completed} of {len(CASES)} cases; see {args.log}")
+    if status != 0 or not finished:
+        raise RuntimeError(f"v32sim exited with status {status} after {completed} cases; see {args.log}")
     print("  FPS is completed updates per second; CPU/GPU are averages per update.\n", flush=True)
 
 

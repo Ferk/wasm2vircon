@@ -3,7 +3,7 @@ package main
 
 type benchCase struct{ mode, count int32 }
 
-var benchCases = [6]benchCase{{0, 10}, {0, 50}, {1, 500}, {1, 2500}, {2, 4}, {2, 64}}
+var benchCases = [...]benchCase{{0, 10}, {0, 50}, {1, 500}, {1, 2500}, {2, 4}, {2, 64}, {3, 16}, {3, 8}}
 
 type repeatState struct {
 	direction      int32
@@ -23,6 +23,8 @@ func resetWorkload(mode int32) {
 		resetBunnies()
 	case 2:
 		resetAlpha()
+	case 3:
+		resetTilemap()
 	}
 }
 
@@ -33,8 +35,10 @@ func workloadCount(mode int32) int32 {
 		return boidCount
 	case 1:
 		return bunnyCount
-	default:
+	case 2:
 		return alphaCount
+	default:
+		return tileSize
 	}
 }
 
@@ -47,6 +51,8 @@ func setWorkloadCount(mode, n int32) {
 		setBunnyCount(n)
 	case 2:
 		setAlphaCount(n)
+	case 3:
+		setTileSize(n)
 	}
 }
 
@@ -89,9 +95,15 @@ func drawHUD(mode, cpu, gpu int32, fps uint32, tour int32) {
 		name = "BunnyMark"
 	} else if mode == 2 {
 		name = "Alpha Swarm"
+	} else if mode == 3 {
+		name = "Tilemap"
 	}
 	printAt(10, 10, name)
-	printAt(230, 10, "Count:")
+	label := "Count:"
+	if mode == 3 {
+		label = "Tile px:"
+	}
+	printAt(205, 10, label)
 	printUIntAt(295, 10, uint32(workloadCount(mode)))
 	printAt(10, 30, "FPS:")
 	printFixed2At(55, 30, float32(fps)/100)
@@ -102,7 +114,11 @@ func drawHUD(mode, cpu, gpu int32, fps uint32, tour int32) {
 	if tour != 0 {
 		printAt(10, 50, "Benchmark tour:")
 		printUIntAt(170, 50, uint32(tour))
-		printAt(180, 50, "/6")
+		printAt(180, 50, "/8")
+	} else if mode == 3 {
+		printAt(10, 50, "Cells:")
+		printUIntAt(75, 50, visibleTileCount())
+		printAt(145, 50, "L/R  DPAD +/-  START")
 	} else {
 		printAt(10, 50, "L/R mode  DPAD +/-  START tour")
 	}
@@ -119,6 +135,8 @@ func benchmarkFrame(mode int32, cpu, gpu *int32, fps *fpsState, tour int32) {
 		updateBunnies()
 	case 2:
 		updateAlpha()
+	case 3:
+		updateTilemap()
 	}
 	virconSetBackgroundColor(colorBlack)
 	if mode == 2 {
@@ -127,8 +145,10 @@ func benchmarkFrame(mode int32, cpu, gpu *int32, fps *fpsState, tour int32) {
 	} else {
 		if mode == 0 {
 			drawBoids()
-		} else {
+		} else if mode == 1 {
 			drawBunnies()
+		} else {
+			drawTilemap()
 		}
 		drawHUD(mode, *cpu, *gpu, fps.hundredths, tour)
 	}
@@ -153,10 +173,10 @@ func benchmarkFrame(mode int32, cpu, gpu *int32, fps *fpsState, tour int32) {
 	}
 }
 
-// runTour reports the six cases through the shared simulator checkpoint format.
+// runTour reports the fixed cases through the shared simulator checkpoint format.
 func runTour() {
 	checksum := int32(0)
-	for i := int32(0); i < 6; i++ {
+	for i := int32(0); i < int32(len(benchCases)); i++ {
 		c := benchCases[i]
 		resetWorkload(c.mode)
 		setWorkloadCount(c.mode, c.count)
@@ -182,12 +202,14 @@ func runTour() {
 		}
 		virconGPUSetMultiplyColor(int32(gpus/updates | averageCPU<<14))
 		virconGPUSetDrawingScale(float32(updates*6000/(frameNumber()-start))/100, 1)
-		virconGPUSetDrawingPoint(n%1000, 1001+i+6*(n/1000))
+		virconGPUSetDrawingPoint(n%1000, 1200+10*c.mode+n/1000)
 		virconGPUSetMultiplyColor(colorWhite)
 		virconGPUSetDrawingScale(1, 1)
 		checksum += (i + 1) * (n + 1)
 	}
-	virconGPUSetDrawingPoint(checksum%997, 6)
+	// Clear the result marker so the completion write triggers the watchpoint.
+	virconGPUSetDrawingPoint(0, 0)
+	virconGPUSetDrawingPoint(checksum%997, 1300+int32(len(benchCases)))
 }
 
 // runBenchmark owns the interactive workload controller.
@@ -217,9 +239,9 @@ func runBenchmark() {
 		}
 		if l && !previousL || r && !previousR {
 			if r && !previousR {
-				mode = (mode + 1) % 3
+				mode = (mode + 1) % 4
 			} else {
-				mode = (mode + 2) % 3
+				mode = (mode + 3) % 4
 			}
 			resetWorkload(mode)
 			cpu = 0
@@ -244,6 +266,8 @@ func runBenchmark() {
 			step = 100
 		} else if mode == 2 {
 			step = 5
+		} else if mode == 3 {
+			step = 2
 		}
 		delta := repeatSteps(&vertical, up, frameNumber())*step + repeatSteps(&horizontal, side, frameNumber())
 		if delta != 0 {

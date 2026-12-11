@@ -21,12 +21,13 @@ set(project_sources
   src/fps_counter.c
   src/alpha_swarm.c
   src/boids.c
+  src/tilemap.c
   src/bunnies.c
 )
 
 # List project-owned headers so editing one triggers recompilation. The public
 # vircon.h dependency is added automatically below.
-set(project_headers src/benchmark.h src/boids.h src/bunnies.h src/count_repeat.h src/fps_counter.h src/alpha_swarm.h)
+set(project_headers src/benchmark.h src/boids.h src/bunnies.h src/count_repeat.h src/fps_counter.h src/alpha_swarm.h src/tilemap.h src/workload.h src/island-map.inc)
 
 # These optional lists customize compilation without changing the pipeline.
 set(project_include_directories)

@@ -20,6 +20,7 @@ set(project_sources
   src/boids.cpp
   src/benchmark.cpp
   src/bunnies.cpp
+  src/tilemap.cpp
   src/alpha_swarm.cpp
   src/count_repeat.cpp
   src/fps_counter.cpp
@@ -32,6 +33,9 @@ set(project_headers
   src/boids.h
   src/benchmark.h
   src/bunnies.h
+  src/tilemap.h
+  src/workload.h
+  src/island-map.inc
   src/alpha_swarm.h
   src/count_repeat.h
   src/fps_counter.h

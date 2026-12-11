@@ -2,6 +2,7 @@
 #include <vircon.h>
 
 #include "alpha_swarm.h"
+#include "workload.h"
 
 enum { INITIAL_LAYERS = 4, MAX_LAYERS = 96, GLYPH_REGION = 257 };
 
@@ -97,3 +98,17 @@ void draw_alpha_swarm(void)
     set_drawing_angle(0.0f);
     set_multiply_color(color_white);
 }
+
+/* Register the workload's presentation, controls, and timed cases. */
+const Workload alpha_workload = {
+    .name = "Alpha Swarm",
+    .parameter_label = "Count:",
+    .vertical_step = 5,
+    .hud_first = 1,
+    .tour_values = {4, 64},
+    .reset = reset_alpha_swarm,
+    .get_parameter = get_alpha_swarm_count,
+    .set_parameter = set_alpha_swarm_count,
+    .update = update_alpha_swarm,
+    .draw = draw_alpha_swarm,
+};

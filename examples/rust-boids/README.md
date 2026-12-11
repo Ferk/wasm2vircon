@@ -7,7 +7,7 @@ are required. The source files keep the workloads separate from the controller.
 
 Use **L/R** to switch workloads, **up/down** to change the count in batches,
 and **left/right** to change it by one. Holding a direction repeats using the
-frame counter. **Start** runs the same six one-second cases as the C ROM and
+frame counter. **Start** runs the same one-second cases as the C ROM and
 then returns to interactive mode. The HUD shows the completed-frame FPS and
 CPU/GPU usage. The optional [benchmark test](../test/README.md) collects and
 compares the language tours with v32sim.

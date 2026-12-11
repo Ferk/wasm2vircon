@@ -2,6 +2,7 @@
 #include <vircon.h>
 
 #include "bunnies.h"
+#include "workload.h"
 
 enum { MAX_BUNNIES = 9999, INITIAL_BUNNIES = 100, PREPARED_BUNNIES = 500 };
 
@@ -72,3 +73,17 @@ void draw_bunnies(void)
         draw_region_at((int)bunnies[i].x, (int)bunnies[i].y);
     set_multiply_color(color_white);
 }
+
+/* Register the workload's presentation, controls, and timed cases. */
+const Workload bunnies_workload = {
+    .name = "BunnyMark",
+    .parameter_label = "Count:",
+    .vertical_step = 100,
+    .hud_first = 0,
+    .tour_values = {500, 2500},
+    .reset = reset_bunnies,
+    .get_parameter = get_bunny_count,
+    .set_parameter = set_bunny_count,
+    .update = update_bunnies,
+    .draw = draw_bunnies,
+};

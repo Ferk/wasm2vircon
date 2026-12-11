@@ -14,9 +14,10 @@ ctest --test-dir build/example-tests -V
 
 `-V` displays each language's live benchmark tour lines as cases finish. CTest's
 usual non-verbose output only displays the test result unless it fails. The
-tour runs two counts each for Boids, BunnyMark, and Alpha Swarm; the current
-counts are defined in the benchmark source. After preparing a case, the ROM
-waits for the next display frame before starting its timer. Each case then
+examples can run different workloads or numbers of cases. Each checkpoint
+identifies its workload and count. The ROM signals completion with the number
+of results and a checksum. After preparing a case, the
+ROM waits for the next display frame before starting its timer. Each case then
 runs for at least 60 display frames, so setup cannot consume part of its
 one-second measurement window.
 
@@ -28,6 +29,14 @@ per-case output. Without the simulator, its batch mode, or a BIOS, CTest still
 collects static metrics. Without Python, it collects the aggregate simulator
 profile without individual case lines. The simulator stops when the tour
 finishes; the ROM itself returns to interactive mode.
+
+The checkpoint protocol uses drawing point Y values `1200..1299` for results.
+Subtract 1200, then divide by 10 for the workload ID (Boids 0, BunnyMark 1,
+Alpha Swarm 2, Tilemap 3). The remainder carries the thousands digit of the
+count, and drawing point X carries the rest. Completion uses Y = 1300 plus
+the number of cases (up to 60), with the checksum in X. Clear Y before
+publishing completion so the simulator watchpoint sees a new transition.
+Saved Wasm needs to use this protocol to produce tour results.
 
 Use CMake cache options when configuring to select other examples or tool
 locations:

@@ -2,56 +2,21 @@
 #include <vircon.h>
 
 #include "benchmark.h"
-#include "alpha_swarm.h"
-#include "boids.h"
-#include "bunnies.h"
 #include "count_repeat.h"
 #include "fps_counter.h"
+#include "workload.h"
 
-enum { CYCLES_PER_FRAME = 250000, TOUR_FRAMES = 60, MODE_BOIDS = 0, MODE_BUNNIES = 1, MODE_ALPHA = 2 };
+enum { CYCLES_PER_FRAME = 250000, TOUR_FRAMES = 60 };
 
-typedef struct BenchmarkCase {
-    int mode;
-    int count;
-} BenchmarkCase;
-
-/* Low and high loads exercise each workload in a predictable order. */
-static const BenchmarkCase tour_cases[] = {
-    {MODE_BOIDS, 10}, {MODE_BOIDS, 50},
-    {MODE_BUNNIES, 500}, {MODE_BUNNIES, 2500},
-    {MODE_ALPHA, 4}, {MODE_ALPHA, 64}
+static const Workload *const workloads[] = {
+    &boids_workload, &bunnies_workload, &alpha_workload, &tilemap_workload
+};
+enum {
+    WORKLOAD_COUNT = sizeof(workloads) / sizeof(workloads[0]),
+    CASES_PER_WORKLOAD = sizeof(workloads[0]->tour_values) / sizeof(workloads[0]->tour_values[0]),
+    TOUR_CASE_COUNT = WORKLOAD_COUNT * CASES_PER_WORKLOAD
 };
 static int tour_case;
-
-/* Reset one workload whenever it becomes active. */
-static void reset_workload(int mode)
-{
-    if (mode == MODE_BOIDS)
-        reset_boids();
-    else if (mode == MODE_BUNNIES)
-        reset_bunnies();
-    else
-        reset_alpha_swarm();
-}
-
-/* Read the current workload size. */
-static int workload_count(int mode)
-{
-    if (mode == MODE_BOIDS) return get_boid_count();
-    if (mode == MODE_BUNNIES) return get_bunny_count();
-    return get_alpha_swarm_count();
-}
-
-/* Apply a workload-specific count and let each module clamp its capacity. */
-static void set_workload_count(int mode, int count)
-{
-    if (mode == MODE_BOIDS)
-        set_boid_count(count);
-    else if (mode == MODE_BUNNIES)
-        set_bunny_count(count);
-    else
-        set_alpha_swarm_count(count);
-}
 
 /* Dim the workload behind the HUD using a scaled translucent BIOS pixel. */
 static void draw_hud_background(void)
@@ -67,12 +32,12 @@ static void draw_hud_background(void)
 }
 
 /* Draw the shared HUD before or after a workload, as its pixel budget permits. */
-static void draw_hud(int mode, int cpu_percent, int gpu_percent, float fps)
+static void draw_hud(const Workload *workload, int cpu_percent, int gpu_percent, float fps)
 {
     draw_hud_background();
-    print_at(10, 10, mode == MODE_BOIDS ? "Boids" : (mode == MODE_BUNNIES ? "BunnyMark" : "Alpha Swarm"));
-    print_at(230, 10, "Count:");
-    print_uint_at(295, 10, (unsigned)workload_count(mode));
+    print_at(10, 10, workload->name);
+    print_at(205, 10, workload->parameter_label);
+    print_uint_at(295, 10, (unsigned)workload->get_parameter());
     print_at(10, 30, "FPS:");
     print_fixed_2_at(55, 30, fps);
     print_at(120, 30, "GPU%:");
@@ -82,38 +47,32 @@ static void draw_hud(int mode, int cpu_percent, int gpu_percent, float fps)
     if (tour_case != 0) {
         print_at(10, 50, "Benchmark tour:");
         print_uint_at(170, 50, (unsigned)tour_case);
-        print_at(180, 50, "/6");
+        print_at(180, 50, "/");
+        print_uint_at(190, 50, TOUR_CASE_COUNT);
+    } else if (workload->get_detail != 0) {
+        print_at(10, 50, workload->detail_label);
+        print_uint_at(75, 50, workload->get_detail());
+        print_at(145, 50, "L/R  DPAD +/-  START");
     } else {
         print_at(10, 50, "L/R mode  DPAD +/-  START tour");
     }
 }
 
 /* Update, draw, and measure one frame using the same HUD for each workload. */
-static void benchmark_frame(int mode, int *cpu_percent, int *gpu_percent, FpsCounter *fps_counter)
+static void benchmark_frame(const Workload *workload, int *cpu_percent, int *gpu_percent, FpsCounter *fps_counter)
 {
     int start_frame = get_frame_counter();
     int start_cycles = get_cycle_counter();
     int remaining_pixels;
 
-    if (mode == MODE_BOIDS)
-        update_boids();
-    else if (mode == MODE_BUNNIES)
-        update_bunnies();
-    else
-        update_alpha_swarm();
+    float fps = (float)fps_counter->hundredths / 100.0f;
+    workload->update();
     clear_screen(color_black);
-    if (mode == MODE_ALPHA) {
-        /* The layer draws can exhaust the budget. Draw the HUD first and
-         * keep the layers below it so the indicators remain visible. */
-        draw_hud(mode, *cpu_percent, *gpu_percent, (float)fps_counter->hundredths / 100.0f);
-        draw_alpha_swarm();
-    } else {
-        if (mode == MODE_BOIDS)
-            draw_boids();
-        else
-            draw_bunnies();
-        draw_hud(mode, *cpu_percent, *gpu_percent, (float)fps_counter->hundredths / 100.0f);
-    }
+    if (workload->hud_first)
+        draw_hud(workload, *cpu_percent, *gpu_percent, fps);
+    workload->draw();
+    if (!workload->hud_first)
+        draw_hud(workload, *cpu_percent, *gpu_percent, fps);
 
     /* Percentages are stored in hundredths to retain fractional precision. */
     *cpu_percent = ((get_frame_counter() - start_frame) * CYCLES_PER_FRAME +
@@ -139,12 +98,12 @@ static void run_tour(void)
     int completed_cases = 0;
     int checksum = 0;
     FpsCounter fps_counter;
-    for (unsigned i = 0; i < sizeof(tour_cases) / sizeof(tour_cases[0]); ++i) {
-        int mode = tour_cases[i].mode;
+    for (unsigned i = 0; i < TOUR_CASE_COUNT; ++i) {
+        const Workload *workload = workloads[i / CASES_PER_WORKLOAD];
         tour_case = (int)i + 1;
-        reset_workload(mode);
-        set_workload_count(mode, tour_cases[i].count);
-        // Begin each timed case at a display-frame boundary after setup.
+        workload->reset();
+        workload->set_parameter(workload->tour_values[i % CASES_PER_WORKLOAD]);
+        /* Begin each timed case at a display-frame boundary after setup. */
         end_frame();
         cpu_percent = 0;
         gpu_percent = 0;
@@ -154,13 +113,13 @@ static void run_tour(void)
         unsigned cpu_total = 0;
         unsigned gpu_total = 0;
         do {
-            benchmark_frame(mode, &cpu_percent, &gpu_percent, &fps_counter);
+            benchmark_frame(workload, &cpu_percent, &gpu_percent, &fps_counter);
             cpu_total += (unsigned)cpu_percent;
             gpu_total += (unsigned)gpu_percent;
             ++updates;
         } while ((unsigned)get_frame_counter() - start_frame < TOUR_FRAMES);
         /* Publish a checkpoint for simulator tools. Drawing point Y above the
-         * screen carries the case and count/1000; X carries count%1000. Colour
+         * screen carries the workload ID and count/1000; X carries count%1000. Colour
          * carries percentage hundredths and scale X carries FPS. */
         unsigned elapsed = (unsigned)get_frame_counter() - start_frame;
         unsigned fps_hundredths = updates * 6000u / elapsed;
@@ -169,22 +128,25 @@ static void run_tour(void)
         if (average_cpu > 262143u) average_cpu = 262143u;
         set_multiply_color((int)(average_gpu | (average_cpu << 14)));
         set_drawing_scale((float)fps_hundredths / 100.0f, 1.0f);
-        int count = workload_count(mode);
-        set_drawing_point(count % 1000, 1001 + (int)i + 6 * (count / 1000));
+        int count = workload->get_parameter();
+        set_drawing_point(count % 1000, 1200 + (int)(i / CASES_PER_WORKLOAD) * 10 + count / 1000);
         set_multiply_color(color_white);
         set_drawing_scale(1.0f, 1.0f);
-        checksum += (int)(i + 1) * (workload_count(mode) + 1);
+        checksum += (int)(i + 1) * (count + 1);
         ++completed_cases;
     }
     /* GPU drawing coordinates are clamped, so keep the checksum in range. */
-    set_drawing_point(checksum % 997, completed_cases);
+    // Clear the result marker so the completion write triggers the watchpoint.
+    set_drawing_point(0, 0);
+    set_drawing_point(checksum % 997, 1300 + completed_cases);
     tour_case = 0;
 }
 
 /* Run the interactive controller; Start launches the deterministic tour. */
 void run_benchmark(void)
 {
-    int mode = MODE_BOIDS;
+    int mode = 0;
+    const Workload *workload = workloads[mode];
     int cpu_percent = 0;
     int gpu_percent = 0;
     int prev_left = 0, prev_right = 0, prev_start = 0;
@@ -192,7 +154,7 @@ void run_benchmark(void)
     FpsCounter fps_counter;
 
     select_gamepad(0);
-    reset_workload(mode);
+    workload->reset();
     fps_counter_reset(&fps_counter, (unsigned)get_frame_counter());
     for (;;) {
         int up = gamepad_up() > 0;
@@ -205,7 +167,7 @@ void run_benchmark(void)
         if (start && !prev_start) {
             run_tour();
             /* Resume the selected workload and wait for a new Start press. */
-            reset_workload(mode);
+            workload->reset();
             fps_counter_reset(&fps_counter, (unsigned)get_frame_counter());
             cpu_percent = 0;
             gpu_percent = 0;
@@ -218,10 +180,11 @@ void run_benchmark(void)
         }
         if ((left && !prev_left) || (right && !prev_right)) {
             if (right && !prev_right)
-                mode = mode == MODE_ALPHA ? MODE_BOIDS : mode + 1;
+                mode = mode == WORKLOAD_COUNT - 1 ? 0 : mode + 1;
             else
-                mode = mode == MODE_BOIDS ? MODE_ALPHA : mode - 1;
-            reset_workload(mode);
+                mode = mode == 0 ? WORKLOAD_COUNT - 1 : mode - 1;
+            workload = workloads[mode];
+            workload->reset();
             fps_counter_reset(&fps_counter, (unsigned)get_frame_counter());
             cpu_percent = 0;
             gpu_percent = 0;
@@ -232,15 +195,14 @@ void run_benchmark(void)
             unsigned frame = (unsigned)get_frame_counter();
             int vertical = count_repeat_steps(&vertical_repeat, up ? 1 : (down ? -1 : 0), frame);
             int horizontal = count_repeat_steps(&horizontal_repeat, dpad_right ? 1 : (dpad_left ? -1 : 0), frame);
-            int step = mode == MODE_BOIDS ? 10 : (mode == MODE_BUNNIES ? 100 : 5);
             if (vertical != 0 || horizontal != 0) {
-                int count = workload_count(mode) + vertical * step + horizontal;
-                set_workload_count(mode, count);
+                int count = workload->get_parameter() + vertical * workload->vertical_step + horizontal;
+                workload->set_parameter(count);
             }
         }
         prev_left = left;
         prev_right = right;
         prev_start = start;
-        benchmark_frame(mode, &cpu_percent, &gpu_percent, &fps_counter);
+        benchmark_frame(workload, &cpu_percent, &gpu_percent, &fps_counter);
     }
 }

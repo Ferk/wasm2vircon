@@ -10,11 +10,10 @@ by one. Holding a direction repeats after 18 display frames, every 6 frames.
 The HUD shows completed-update FPS and CPU/GPU usage. Counts range from zero
 to 150 boids, 9999 bunnies, or 96 alpha layers.
 
-**Start** runs the same six cases as the other ports: 10 and 50 boids,
-500 and 2500 bunnies, and 4 and 64 alpha layers. Each case starts after a
-display-frame boundary and runs for at least 60 display frames. The ROM
-publishes the same simulator checkpoints and then resumes interactive mode.
-It can be measured by the shared [benchmark collector](../test/README.md).
+**Start** runs the same eight cases as the other ports. Each case starts
+after a display-frame boundary and runs for at least 60 display frames.
+The ROM publishes the same simulator checkpoints and then resumes interactive
+mode. It can be measured by the shared [benchmark collector](../test/README.md).
 
 ## Requirements and build
 

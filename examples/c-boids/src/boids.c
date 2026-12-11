@@ -2,6 +2,7 @@
 #include <vircon.h>
 
 #include "boids.h"
+#include "workload.h"
 
 #define MAX_BOID_COUNT     150
 #define INITIAL_BOID_COUNT 50
@@ -278,3 +279,17 @@ void draw_boids(void)
     set_drawing_scale(1.0f, 1.0f);
     set_multiply_color(color_white);
 }
+
+/* Register the workload's presentation, controls, and timed cases. */
+const Workload boids_workload = {
+    .name = "Boids",
+    .parameter_label = "Count:",
+    .vertical_step = 10,
+    .hud_first = 0,
+    .tour_values = {10, 50},
+    .reset = reset_boids,
+    .get_parameter = get_boid_count,
+    .set_parameter = set_boid_count,
+    .update = update_boids,
+    .draw = draw_boids,
+};

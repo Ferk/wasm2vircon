@@ -20,6 +20,11 @@ The different benchmark modes included are:
   after its pixel budget is exhausted. The HUD is drawn first, above the layers,
   so it remains visible when GPU usage reaches 100%. The glyph's region is
   derived from the active BIOS font, including with the standard BIOS.
+- **Tilemap** scrolls a seeded 256×256 island map using BIOS glyphs. The map is
+  generated ahead of time and stored as a packed map in the ROM. Run
+  `python3 generate-islands.py` from the example directory to regenerate the map data for all ports in this checkout.
+  Up/Down changes tile size by two pixels and Left/Right by one, from 4 to
+  32 pixels. Smaller tiles zoom out and increase the visible cell count.
 
 All modes use the same HUD and timing code. `FPS` counts complete update and
 drawing iterations over at least 60 display frames, including time spent
@@ -32,7 +37,8 @@ of those frames.
 
 Press **Start** at any time to run the benchmark tour. It resets each workload
 and runs each case for at least 60 display frames (about one second), going
-through different modes and count values. The HUD shows the current case;
+through different modes and count values. The last two cases scroll the same
+island map at 16- and 8-pixel zoom levels. The HUD shows the current case;
 the selected interactive workload resumes after the final one. A slow iteration can span multiple display
 frames, so each case finishes after its current iteration and can exceed one second.
 

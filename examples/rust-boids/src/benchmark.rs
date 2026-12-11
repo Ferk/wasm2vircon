@@ -1,12 +1,12 @@
-//! Shared controls, timing, and deterministic six-case benchmark tour.
-use crate::{alpha_swarm as alpha, boids, bunnies, vircon as v};
+//! Shared controls, timing, and deterministic benchmark tour.
+use crate::{alpha_swarm as alpha, boids, bunnies, tilemap, vircon as v};
 const FPS_HUNDREDTHS: u32 = v::FRAMES_PER_SECOND as u32 * 100;
 #[derive(Clone, Copy)]
 struct Case {
     mode: i32,
     count: i32,
 }
-const CASES: [Case; 6] = [
+const CASES: [Case; 8] = [
     Case { mode: 0, count: 10 },
     Case { mode: 0, count: 50 },
     Case {
@@ -19,6 +19,8 @@ const CASES: [Case; 6] = [
     },
     Case { mode: 2, count: 4 },
     Case { mode: 2, count: 64 },
+    Case { mode: 3, count: 16 },
+    Case { mode: 3, count: 8 },
 ];
 #[derive(Default)]
 struct Repeat {
@@ -48,7 +50,8 @@ fn reset(m: i32) {
     match m {
         0 => boids::initialize(),
         1 => bunnies::reset(),
-        _ => alpha::reset(),
+        2 => alpha::reset(),
+        _ => tilemap::reset(),
     }
 }
 // Return the selected workload count.
@@ -56,7 +59,8 @@ fn count(m: i32) -> i32 {
     match m {
         0 => boids::count(),
         1 => bunnies::count(),
-        _ => alpha::count(),
+        2 => alpha::count(),
+        _ => tilemap::count(),
     }
 }
 // Select and clamp the workload count.
@@ -64,7 +68,8 @@ fn set_count(m: i32, n: i32) {
     match m {
         0 => boids::set_count(n),
         1 => bunnies::set_count(n),
-        _ => alpha::set_count(n),
+        2 => alpha::set_count(n),
+        _ => tilemap::set_count(n),
     }
 }
 // Convert a held direction into frame-timed count changes.
@@ -105,10 +110,11 @@ fn hud(mode: i32, cpu: i32, gpu: i32, fps: u32, tour: i32) {
     let name: &[u8] = match mode {
         0 => b"Boids",
         1 => b"BunnyMark",
-        _ => b"Alpha Swarm",
+        2 => b"Alpha Swarm",
+        _ => b"Tilemap",
     };
     v::print_at(10, 10, name);
-    v::print_at(230, 10, b"Count:");
+    v::print_at(205, 10, if mode == 3 { b"Tile px:" } else { b"Count:" });
     v::print_uint_at(295, 10, count(mode) as u32);
     v::print_at(10, 30, b"FPS:");
     v::print_fixed_2_at(55, 30, fps as f32 / 100.0);
@@ -119,7 +125,11 @@ fn hud(mode: i32, cpu: i32, gpu: i32, fps: u32, tour: i32) {
     if tour != 0 {
         v::print_at(10, 50, b"Benchmark tour:");
         v::print_uint_at(170, 50, tour as u32);
-        v::print_at(180, 50, b"/6")
+        v::print_at(180, 50, b"/8")
+    } else if mode == 3 {
+        v::print_at(10, 50, b"Cells:");
+        v::print_uint_at(75, 50, tilemap::cells());
+        v::print_at(145, 50, b"L/R  DPAD +/-  START");
     } else {
         v::print_at(10, 50, b"L/R mode  DPAD +/-  START tour")
     }
@@ -131,7 +141,8 @@ fn frame(mode: i32, cpu: &mut i32, gpu: &mut i32, fps: &mut Fps, tour: i32) {
     match mode {
         0 => boids::update(),
         1 => bunnies::update(),
-        _ => alpha::update(),
+        2 => alpha::update(),
+        _ => tilemap::update(),
     }
     v::clear_screen(v::COLOR_BLACK);
     if mode == 2 {
@@ -140,8 +151,10 @@ fn frame(mode: i32, cpu: &mut i32, gpu: &mut i32, fps: &mut Fps, tour: i32) {
     } else {
         if mode == 0 {
             boids::draw()
-        } else {
+        } else if mode == 1 {
             bunnies::draw()
+        } else {
+            tilemap::draw()
         }
         hud(mode, *cpu, *gpu, fps.hundredths, tour)
     }
@@ -195,12 +208,14 @@ fn tour() {
             (updates * FPS_HUNDREDTHS / now().wrapping_sub(start)) as f32 / 100.0,
             1.0,
         );
-        v::set_drawing_point(n % 1000, 1001 + i as i32 + 6 * (n / 1000));
+        v::set_drawing_point(n % 1000, 1200 + c.mode * 10 + n / 1000);
         v::set_multiply_color(v::COLOR_WHITE);
         v::set_drawing_scale(1.0, 1.0);
         checksum += (i as i32 + 1) * (n + 1)
     }
-    v::set_drawing_point(checksum % 997, 6)
+    // Clear the result marker so the completion write triggers the watchpoint.
+    v::set_drawing_point(0, 0);
+    v::set_drawing_point(checksum % 997, 1300 + CASES.len() as i32)
 }
 /// Run the interactive benchmark controller.
 pub fn run() -> ! {
@@ -228,7 +243,7 @@ pub fn run() -> ! {
             continue;
         }
         if (l && !pl) || (r && !pr) {
-            mode = (mode + if r && !pr { 1 } else { 2 }) % 3;
+            mode = (mode + if r && !pr { 1 } else { 3 }) % 4;
             reset(mode);
             cpu = 0;
             gpu = 0;
@@ -253,7 +268,8 @@ pub fn run() -> ! {
         let step = match mode {
             0 => 10,
             1 => 100,
-            _ => 5,
+            2 => 5,
+            _ => 2,
         };
         let delta = repeat(&mut vertical, up, now()) * step + repeat(&mut horizontal, side, now());
         if delta != 0 {

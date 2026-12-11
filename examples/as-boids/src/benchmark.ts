@@ -3,8 +3,11 @@ import * as boids from "./boids";
 import * as bunnies from "./bunnies";
 import * as alpha from "./alpha_swarm";
 
-enum Mode { Boids, Bunnies, Alpha }
-const cases = memory.data<i32>([10, 50, 500, 2500, 4, 64]);
+import * as tilemap from "./tilemap";
+
+enum Mode { Boids, Bunnies, Alpha, Tiles }
+const caseCount = 8;
+const cases = memory.data<i32>([10, 50, 500, 2500, 4, 64, 16, 8]);
 
 @unmanaged class Repeat {
   direction: i32;
@@ -43,42 +46,49 @@ const horizontal = changetype<Repeat>(memory.data(offsetof<Repeat>()));
 function reset(mode: Mode): void {
   if (mode == Mode.Boids) boids.reset();
   else if (mode == Mode.Bunnies) bunnies.reset();
-  else alpha.reset();
+  else if (mode == Mode.Alpha) alpha.reset();
+  else tilemap.reset();
 }
 function count(mode: Mode): i32 {
   if (mode == Mode.Boids) return boids.count();
   if (mode == Mode.Bunnies) return bunnies.count();
-  return alpha.count();
+  if (mode == Mode.Alpha) return alpha.count();
+  return tilemap.count();
 }
 function setCount(mode: Mode, n: i32): void {
   if (mode == Mode.Boids) boids.setCount(n);
   else if (mode == Mode.Bunnies) bunnies.setCount(n);
-  else alpha.setCount(n);
+  else if (mode == Mode.Alpha) alpha.setCount(n);
+  else tilemap.setCount(n);
 }
 function hud(mode: Mode, index: i32): void {
   v.selectTexture(-1); v.selectRegion(256); v.blending(0x20);
   v.multiplyColor(0xb0000000); v.drawingScale(380, 70);
   v.drawingPoint(5, 5); v.drawZoomed();
   v.drawingScale(1, 1); v.multiplyColor(v.WHITE);
-  v.printAt(10, 10, mode == Mode.Boids ? "Boids" : mode == Mode.Bunnies ? "BunnyMark" : "Alpha Swarm");
-  v.printAt(230, 10, "Count:"); v.printUIntAt(295, 10, <u32>count(mode));
+  v.printAt(10, 10, mode == Mode.Boids ? "Boids" : mode == Mode.Bunnies ? "BunnyMark" : mode == Mode.Alpha ? "Alpha Swarm" : "Tilemap");
+  v.printAt(205, 10, mode == Mode.Tiles ? "Tile px:" : "Count:"); v.printUIntAt(295, 10, <u32>count(mode));
   v.printAt(10, 30, "FPS:"); v.printHundredthsAt(55, 30, metrics.hundredths);
   v.printAt(120, 30, "GPU%:"); v.printHundredthsAt(175, 30, metrics.gpu);
   v.printAt(245, 30, "CPU%:"); v.printHundredthsAt(300, 30, metrics.cpu);
   if (index != 0) {
-    v.printAt(10, 50, "Benchmark tour:"); v.printUIntAt(170, 50, <u32>index); v.printAt(180, 50, "/6");
+    v.printAt(10, 50, "Benchmark tour:"); v.printUIntAt(170, 50, <u32>index); v.printAt(180, 50, "/8");
+  } else if (mode == Mode.Tiles) {
+    v.printAt(10, 50, "Cells:"); v.printUIntAt(75, 50, tilemap.cells());
+    v.printAt(145, 50, "L/R  DPAD +/-  START");
   } else v.printAt(10, 50, "L/R mode  DPAD +/-  START tour");
 }
 function frame(mode: Mode, index: i32): void {
   const start = v.frameCounter(), cycles = v.cycleCounter();
   if (mode == Mode.Boids) boids.update();
   else if (mode == Mode.Bunnies) bunnies.update();
-  else alpha.update();
+  else if (mode == Mode.Alpha) alpha.update();
+  else tilemap.update();
   v.clearScreen(v.BLACK);
   // The high alpha load can consume the GPU budget: keep its HUD visible.
   if (mode == Mode.Alpha) { hud(mode, index); alpha.draw(); }
   else {
-    if (mode == Mode.Boids) boids.draw(); else bunnies.draw();
+    if (mode == Mode.Boids) boids.draw(); else if (mode == Mode.Bunnies) bunnies.draw(); else tilemap.draw();
     hud(mode, index);
   }
   metrics.cpu = ((v.frameCounter() - start) * 250000 + <u32>(v.cycleCounter() - cycles)) / 25;
@@ -94,7 +104,7 @@ function frame(mode: Mode, index: i32): void {
 }
 function tour(): void {
   let checksum = 0;
-  for (let i = 0; i < 6; ++i) {
+  for (let i = 0; i < caseCount; ++i) {
     const mode = <Mode>(i / 2);
     reset(mode); setCount(mode, load<i32>(cases + <usize>(i * 4)));
     // Exclude setup and its partial frame from the one-second measurement.
@@ -109,11 +119,13 @@ function tour(): void {
     const averageCPU = min(<u32>262143, cpus / updates);
     v.multiplyColor(<i32>((gpus / updates) | (averageCPU << 14)));
     v.drawingScale(<f32>(updates * 6000 / (v.frameCounter() - start)) / 100, 1);
-    v.drawingPoint(n % 1000, 1001 + i + 6 * (n / 1000));
+    v.drawingPoint(n % 1000, 1200 + <i32>mode * 10 + n / 1000);
     v.multiplyColor(v.WHITE); v.drawingScale(1, 1);
     checksum += (i + 1) * (n + 1);
   }
-  v.drawingPoint(checksum % 997, 6);
+  // Clear the result marker so the completion write triggers the watchpoint.
+  v.drawingPoint(0, 0);
+  v.drawingPoint(checksum % 997, 1300 + caseCount);
 }
 
 export function run(): void {
@@ -129,12 +141,12 @@ export function run(): void {
       continue;
     }
     if ((l && !previousL) || (r && !previousR)) {
-      mode = <Mode>((<i32>mode + (r && !previousR ? 1 : 2)) % 3);
+      mode = <Mode>((<i32>mode + (r && !previousR ? 1 : 3)) % 4);
       reset(mode); metrics.reset(); vertical.direction = 0; horizontal.direction = 0;
     }
     const up = v.up() > 0 ? 1 : v.down() > 0 ? -1 : 0;
     const side = v.right() > 0 ? 1 : v.left() > 0 ? -1 : 0;
-    const step = mode == Mode.Boids ? 10 : mode == Mode.Bunnies ? 100 : 5;
+    const step = mode == Mode.Boids ? 10 : mode == Mode.Bunnies ? 100 : mode == Mode.Alpha ? 5 : 2;
     const now = v.frameCounter();
     const delta = vertical.steps(up, now) * step + horizontal.steps(side, now);
     if (delta != 0) setCount(mode, count(mode) + delta);
