@@ -140,6 +140,8 @@ static bool match_instruction(WasmBodyCursor *original, WasmBodyCursor *encoded)
     case 0x43: /* f32.const */
     case 0x44: /* f64.const */
       return match_bytes(original, encoded, opcode == 0x43 ? 4 : 8);
+    case 0xfc: /* Saturating float-to-integer conversions have no further immediates. */
+      return match_leb(original, encoded, 32, false, &value) && value <= 7;
     default:
       return false;
   }

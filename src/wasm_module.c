@@ -1739,7 +1739,8 @@ static bool set_debug_local(WasmFunction *function, size_t index, const char *na
   if (copy == NULL)
     return false;
   free(function->debug_locals[index].name);
-  function->debug_locals[index] = (WasmDebugLocal){copy, is_unsigned};
+  free(function->debug_locals[index].ranges);
+  function->debug_locals[index] = (WasmDebugLocal){.name = copy, .is_unsigned = is_unsigned};
   return true;
 }
 
@@ -1759,14 +1760,25 @@ static bool read_debug_local_names(BinaryenFunctionRef source, WasmFunction *fun
 typedef struct DwarfParameterContext {
   const WasmDwarfInfo *dwarf;
   WasmModule *module;
+  bool ranged_debug;
 } DwarfParameterContext;
+
+static bool has_debug_address(const WasmExpr *expr, WasmCodeSpan range) {
+  if (expr->debug_wasm_address >= range.start && expr->debug_wasm_address < range.end)
+    return true;
+  for (size_t i = 0; i < expr->child_count; ++i)
+    if (has_debug_address(expr->children[i], range))
+      return true;
+  return false;
+}
 
 /* Only an exact original body and a matching parameter type establish a
  * fixed native frame slot. A source name takes precedence over a Wasm name. */
-static bool bind_dwarf_parameter(void *opaque, WasmCodeSpan body, uint32_t local,
+static bool bind_dwarf_parameter(void *opaque, WasmCodeSpan body, WasmCodeSpan range, uint32_t local,
                                  const char *name, WasmDwarfScalarKind kind) {
   DwarfParameterContext *context = opaque;
-  if (!usable_debug_name(name))
+  bool full = range.start == body.start && range.end == body.end;
+  if (!usable_debug_name(name) || (!full && !context->ranged_debug))
     return true;
   for (size_t i = 0; i < context->dwarf->function_count; ++i) {
     const WasmDwarfFunctionLocation *location = &context->dwarf->functions[i];
@@ -1779,15 +1791,41 @@ static bool bind_dwarf_parameter(void *opaque, WasmCodeSpan body, uint32_t local
     if (function == NULL || function->is_import || local >= function->param_count ||
         function->params[local] != expected)
       return true;
-    return set_debug_local(&context->module->functions[function->index], local, name,
-                           kind == WASM_DWARF_UNSIGNED);
+    WasmFunction *out = &context->module->functions[function->index];
+    if (!full && !has_debug_address(function->body, range))
+      return true;
+    WasmDebugLocal *entry = out->debug_locals != NULL ? &out->debug_locals[local] : NULL;
+    if (!full && entry != NULL && entry->from_dwarf) {
+      if (entry->range_count == 0 || strcmp(entry->name, name) != 0 ||
+          entry->is_unsigned != (kind == WASM_DWARF_UNSIGNED) ||
+          range.start < entry->ranges[entry->range_count - 1].end)
+        return true;
+    } else {
+      if (!set_debug_local(out, local, name, kind == WASM_DWARF_UNSIGNED))
+        return false;
+      entry = &out->debug_locals[local];
+      entry->from_dwarf = true;
+    }
+    if (full)
+      return true;
+    if (entry->range_count == SIZE_MAX / sizeof(*entry->ranges))
+      return false;
+    WasmDebugRange *ranges = realloc(entry->ranges, (entry->range_count + 1) * sizeof(*ranges));
+    if (ranges == NULL)
+      return false;
+    entry->ranges = ranges;
+    ranges[entry->range_count++] = (WasmDebugRange){range.start, range.end};
+    out->has_debug_ranges = true;
+    return true;
   }
   return true;
 }
 
-/* A loop fast path can keep an updated parameter in a register until exit. */
+/* A loop fast path can keep an updated parameter in a register until exit.
+ * Ranged homes are emitted only with all optional backend passes disabled. */
 static void discard_mutable_parameter_names(WasmFunction *function, const WasmExpr *expr) {
-  if (expr->kind == WASM_EXPR_LOCAL_SET && expr->index < function->param_count) {
+  if (expr->kind == WASM_EXPR_LOCAL_SET && expr->index < function->param_count &&
+      function->debug_locals[expr->index].range_count == 0) {
     free(function->debug_locals[expr->index].name);
     function->debug_locals[expr->index].name = NULL;
   }
@@ -2273,6 +2311,7 @@ static bool map_expression_locations(BinaryenModuleRef source, const unsigned ch
     uint32_t address = original_body.start + (uint32_t)original_offset;
     const WasmDwarfLineRow *row = statement_at(dwarf, address, original_body.start);
     WasmExpr *expression = tag->expression;
+    expression->debug_wasm_address = address;
     if (row == NULL || expression->debug_file != NULL)
       continue;
     expression->debug_file = copy_string(row->file);
@@ -2293,7 +2332,7 @@ done:
 
 /* Loads, validates, and converts one Wasm module through the Binaryen C API. */
 bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, bool emit_debug,
-                      WasmModule *module, Diagnostics *diagnostics) {
+                      bool ranged_debug, WasmModule *module, Diagnostics *diagnostics) {
   char *contents = NULL, *filtered = NULL;
   size_t size = 0, filtered_size = 0;
   BinaryenModuleRef source = NULL;
@@ -2461,7 +2500,9 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
       goto fail;
     }
   }
-  DwarfParameterContext parameters = {&dwarf, module};
+  if (!map_expression_locations(source, (const unsigned char *)contents, &dwarf, &tags, diagnostics))
+    goto fail;
+  DwarfParameterContext parameters = {&dwarf, module, ranged_debug};
   if (contents != NULL && !normalized_input && !wasm_dwarf_visit_parameters(&dwarf, bind_dwarf_parameter, &parameters)) {
     diagnostics_error(diagnostics, "out of memory retaining DWARF parameters");
     goto fail;
@@ -2474,8 +2515,6 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
   if (!read_data_segments(source, module, metadata.active_data_offsets_are_i32_const, diagnostics))
     goto fail;
   if (emit_debug && !disambiguate_debug_names(module, diagnostics))
-    goto fail;
-  if (!map_expression_locations(source, (const unsigned char *)contents, &dwarf, &tags, diagnostics))
     goto fail;
   BinaryenModuleDispose(source);
   free(contents);
@@ -2506,8 +2545,10 @@ void wasm_module_dispose(WasmModule *module) {
       free(f->params);
       free(f->locals);
       if (f->debug_locals != NULL) {
-        for (size_t i = 0; i < f->param_count + f->local_count; ++i)
+        for (size_t i = 0; i < f->param_count + f->local_count; ++i) {
           free(f->debug_locals[i].name);
+          free(f->debug_locals[i].ranges);
+        }
         free(f->debug_locals);
       }
       free_expression(f->body);

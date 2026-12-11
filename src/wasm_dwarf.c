@@ -867,27 +867,67 @@ static bool read_parameter_die(Reader *data, Reader abbrev, WasmDwarfSection str
   return false;
 }
 
-/* A single location-list entry may be treated like an inline location when
- * it covers the entire function. Shorter or changing ranges need IR range
- * tracking, so the fixed-home emitter cannot publish them. */
-static WasmDwarfSection full_parameter_location(WasmDwarfSection locations,
-                                               const DwarfParameterDie *die, uint32_t base, WasmCodeSpan body) {
-  if (!die->has_loc_offset)
-    return die->location;
-  if (die->loc_offset >= locations.size)
-    return (WasmDwarfSection){0};
-  Reader list = {locations.bytes, locations.size, die->loc_offset};
-  uint32_t low, high, end_low, end_high;
+static bool visit_parameter_location(WasmDwarfSection location, WasmCodeSpan body, WasmCodeSpan range,
+                                     const char *name, WasmDwarfScalarKind kind,
+                                     WasmDwarfParameterVisitor visit, void *context) {
+  Reader expr = {location.bytes, location.size, 0};
+  uint8_t opcode, storage, end;
+  uint32_t local;
+  if (!read_u8(&expr, &opcode) || opcode != DW_OP_WASM_location ||
+      !read_u8(&expr, &storage) || storage != 0 || !read_uleb32(&expr, &local) ||
+      !read_u8(&expr, &end) || end != DW_OP_stack_value || expr.offset != expr.size)
+    return true;
+  return visit(context, body, range, local, name, kind);
+}
+
+/* Read one DWARF v4 list entry. Base selection records affect following
+ * entries only. Validate the entire list before publishing any ranges. */
+static bool read_location_range(Reader *list, WasmCodeSpan body, uint32_t *base,
+                                WasmCodeSpan *range, WasmDwarfSection *location) {
+  uint32_t low, high;
+  do {
+    if (!read_u32(list, &low) || !read_u32(list, &high))
+      return false;
+    if (low == UINT32_MAX)
+      *base = high;
+  } while (low == UINT32_MAX);
+  if (low == 0 && high == 0) {
+    *range = (WasmCodeSpan){0};
+    return true;
+  }
+  uint64_t start = (uint64_t)*base + low, end = (uint64_t)*base + high;
   uint16_t size;
-  if (!read_u32(&list, &low) || !read_u32(&list, &high) || low == UINT32_MAX ||
-      (uint64_t)base + low != body.start || (uint64_t)base + high != body.end ||
-      !read_u16(&list, &size) || size > list.size - list.offset)
-    return (WasmDwarfSection){0};
-  WasmDwarfSection expr = {list.bytes + list.offset, size};
-  list.offset += size;
-  if (!read_u32(&list, &end_low) || !read_u32(&list, &end_high) || end_low != 0 || end_high != 0)
-    return (WasmDwarfSection){0};
-  return expr;
+  if (start < body.start || end > body.end || start < range->end || end < start ||
+      !read_u16(list, &size) || size > list->size - list->offset)
+    return false;
+  *range = (WasmCodeSpan){(uint32_t)start, (uint32_t)end};
+  *location = (WasmDwarfSection){list->bytes + list->offset, size};
+  list->offset += size;
+  return true;
+}
+
+static bool visit_parameter_locations(WasmDwarfSection locations, const DwarfParameterDie *die,
+                                      uint32_t base, WasmCodeSpan body, WasmDwarfScalarKind kind,
+                                      WasmDwarfParameterVisitor visit, void *context) {
+  if (!die->has_loc_offset)
+    return visit_parameter_location(die->location, body, body, die->name, kind, visit, context);
+  if (die->loc_offset >= locations.size)
+    return true;
+  Reader list = {locations.bytes, locations.size, die->loc_offset};
+  Reader check = list;
+  WasmCodeSpan range = {0};
+  WasmDwarfSection location;
+  uint32_t check_base = base;
+  do {
+    if (!read_location_range(&check, body, &check_base, &range, &location))
+      return true;
+  } while (range.end != 0);
+
+  while (read_location_range(&list, body, &base, &range, &location) && range.end != 0)
+    if (range.start < range.end &&
+        !visit_parameter_location(location, body, range, die->name, kind, visit, context))
+      return false;
+  return true;
 }
 
 static bool visit_parameter_unit(const WasmDwarfInfo *info, Reader unit, size_t unit_start,
@@ -922,21 +962,15 @@ static bool visit_parameter_unit(const WasmDwarfInfo *info, Reader unit, size_t 
     if (die.tag == DW_TAG_parameter && function_depth != SIZE_MAX && depth == function_depth + 1 &&
         die.name != NULL && die.has_type && !die.has_start_scope &&
         die.type >= first_die - unit_start && die.type < unit.size - unit_start) {
-      WasmDwarfSection location = full_parameter_location(info->debug_loc, &die, base, body);
-      Reader expr = {location.bytes, location.size, 0};
-      uint8_t opcode, storage, end;
-      uint32_t local;
       Reader type = {unit.bytes, unit.size, unit_start + die.type};
       DwarfParameterDie scalar = {0};
-      if (read_u8(&expr, &opcode) && opcode == DW_OP_WASM_location &&
-          read_u8(&expr, &storage) && storage == 0 && read_uleb32(&expr, &local) &&
-          read_u8(&expr, &end) && end == DW_OP_stack_value && expr.offset == expr.size &&
-          read_parameter_die(&type, abbrev, info->debug_str, &scalar) &&
-          scalar.tag == DW_TAG_base_type && scalar.size == 4) {
-        if ((scalar.encoding == DW_ATE_signed || scalar.encoding == DW_ATE_unsigned ||
-             scalar.encoding == DW_ATE_float) &&
-            !visit(context, body, local, die.name, scalar.encoding == DW_ATE_float ? WASM_DWARF_FLOAT :
-                   scalar.encoding == DW_ATE_unsigned ? WASM_DWARF_UNSIGNED : WASM_DWARF_SIGNED))
+      if (read_parameter_die(&type, abbrev, info->debug_str, &scalar) &&
+          scalar.tag == DW_TAG_base_type && scalar.size == 4 &&
+          (scalar.encoding == DW_ATE_signed || scalar.encoding == DW_ATE_unsigned ||
+           scalar.encoding == DW_ATE_float)) {
+        WasmDwarfScalarKind kind = scalar.encoding == DW_ATE_float ? WASM_DWARF_FLOAT :
+                                   scalar.encoding == DW_ATE_unsigned ? WASM_DWARF_UNSIGNED : WASM_DWARF_SIGNED;
+        if (!visit_parameter_locations(info->debug_loc, &die, base, body, kind, visit, context))
           return false;
       }
     }

@@ -69,9 +69,9 @@ typedef enum WasmDwarfScalarKind {
   WASM_DWARF_SIGNED, WASM_DWARF_UNSIGNED, WASM_DWARF_FLOAT
 } WasmDwarfScalarKind;
 
-typedef bool (*WasmDwarfParameterVisitor)(void *context, WasmCodeSpan body, uint32_t local,
+typedef bool (*WasmDwarfParameterVisitor)(void *context, WasmCodeSpan body, WasmCodeSpan range, uint32_t local,
                                          const char *name, WasmDwarfScalarKind kind);
-/* Visits direct scalar parameters whose locations cover the whole function. */
+/* Visits the ranges with direct Wasm-local locations for scalar parameters. */
 bool wasm_dwarf_visit_parameters(const WasmDwarfInfo *info, WasmDwarfParameterVisitor visit, void *context);
 
 /* Builds a byte-for-byte core/custom module view with DWARF sections omitted. */

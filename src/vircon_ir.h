@@ -144,6 +144,7 @@ typedef struct VirconIrNode {
   /* Source paths are borrowed from the Wasm module and its expressions. */
   const char *debug_file;
   uint32_t debug_line, debug_column;
+  uint32_t debug_wasm_address;
   bool debug_function_entry, debug_function_end;
   /* Borrowed metadata on the last prologue instruction. */
   const struct WasmFunction *debug_frame;

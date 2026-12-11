@@ -124,6 +124,7 @@ static bool inspect_ir(IrInspection *inspection, const VirconIrProgram *program,
     snapshot->nodes[i].debug_file = node->debug_file;
     snapshot->nodes[i].debug_line = node->debug_line;
     snapshot->nodes[i].debug_column = node->debug_column;
+    snapshot->nodes[i].debug_wasm_address = node->debug_wasm_address;
     snapshot->nodes[i].debug_function_entry = node->debug_function_entry;
     snapshot->nodes[i].debug_function_end = node->debug_function_end;
     snapshot->nodes[i].debug_frame = node->debug_frame;
@@ -643,8 +644,13 @@ int main(int argc, char **argv) {
                      validate_only ? "validating" : "translating", input_path, entry_name, input_optimization_name);
   if (stats_format != STATS_NONE)
     stats.times_ms[0] = cpu_time_ms();
+  /* Local slots and ranged parameter homes require the baseline backend. */
+  lowering_options.stable_debug_locals = true;
+  for (size_t pass = 0; pass < PASS_COUNT; ++pass)
+    if (passes[pass])
+      lowering_options.stable_debug_locals = false;
   if (!wasm_module_load(input_path, entry_name, input_optimization, lowering_options.emit_debug,
-                        &module, &diagnostics)) {
+                        lowering_options.stable_debug_locals, &module, &diagnostics)) {
     goto done;
   }
   if (!wasm_module_legalize_linker_artifacts(&module, &diagnostics)) {
@@ -667,12 +673,6 @@ int main(int argc, char **argv) {
   if (lowering_options.optimization_remarks)
     diagnostics_note(&diagnostics, "optimization: input profile=%s", input_optimization_name);
   lowering_options.disable_loop_versioning = !passes[PASS_LOOP_VERSIONING];
-  /* Until local homes are tracked through rewrites, publish local slots only
-   * with the backend passes disabled. Parameter homes are checked separately. */
-  lowering_options.stable_debug_locals = true;
-  for (size_t pass = 0; pass < PASS_COUNT; ++pass)
-    if (passes[pass])
-      lowering_options.stable_debug_locals = false;
   lowering_options.trim_frames = passes[PASS_FRAME_TRIMMING];
   if (verbose) {
     diagnostics_note(&diagnostics, "backend passes: -O%d with the following settings", optimization_level);

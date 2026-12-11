@@ -267,6 +267,7 @@ static bool emit(Context *context, const char *format, ...) {
   bool linear_operation = false;
   if (context->current_expression != NULL) {
     const WasmExpr *expression = context->current_expression;
+    context->program->nodes[context->program->count - 1].debug_wasm_address = expression->debug_wasm_address;
     if (debug_location_encodable(expression->debug_file, expression->debug_line)) {
       VirconIrNode *node = &context->program->nodes[context->program->count - 1];
       node->debug_file = expression->debug_file;

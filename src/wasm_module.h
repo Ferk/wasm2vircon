@@ -160,6 +160,7 @@ typedef struct WasmExpr {
   /* Verified DWARF statement, if this expression starts one. */
   char *debug_file;
   uint32_t debug_line, debug_column;
+  uint32_t debug_wasm_address; /* Verified offset in the Wasm code section, or zero. */
   char *name;
   /* Case target labels for br_table; name stores its required default label. */
   char **branch_targets;
@@ -184,9 +185,16 @@ typedef struct WasmExpr {
 } WasmExpr;
 
 /* One Wasm function, including imports and its compiler-owned body tree. */
+typedef struct WasmDebugRange {
+  uint32_t start, end;
+} WasmDebugRange;
+
 typedef struct WasmDebugLocal {
   char *name;
   bool is_unsigned;
+  bool from_dwarf;
+  WasmDebugRange *ranges;
+  size_t range_count;
 } WasmDebugLocal;
 
 typedef struct WasmFunction {
@@ -207,6 +215,7 @@ typedef struct WasmFunction {
   WasmValueType *locals;
   /* Optional debugger identifiers and types, indexed like local.get. */
   WasmDebugLocal *debug_locals;
+  bool has_debug_ranges;
   size_t local_count;
   WasmExpr *body;
 } WasmFunction;
@@ -271,7 +280,7 @@ typedef enum WasmInputOptimization {
 } WasmInputOptimization;
 /* Decodes a Wasm file after the selected in-process normalization profile. */
 bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimization optimization, bool emit_debug,
-                      WasmModule *module, Diagnostics *diagnostics);
+                      bool ranged_debug, WasmModule *module, Diagnostics *diagnostics);
 /* Resolves a decoded global by its module-internal name. */
 const WasmGlobal *wasm_module_find_global(const WasmModule *module, const char *name);
 /* Writes a Binaryen-decoded module inventory and complete printed Wasm text. */

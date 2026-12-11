@@ -123,13 +123,22 @@ typedef struct DebugEmission {
   const char *function;
   const VirconIrNode *location;
   bool variable_scope;
+  const WasmFunction *ranged_frame;
+  uint32_t previous_wasm_address;
 } DebugEmission;
+
+static bool variable_has_location(const WasmDebugLocal *local, uint32_t address) {
+  for (size_t i = 0; i < local->range_count && local->ranges[i].start <= address; ++i)
+    if (address < local->ranges[i].end)
+      return true;
+  return false;
+}
 
 /* Parameter words grow above BP, while locals grow below it. An i64
  * occupies two words even though it has no scalar debugger record. */
-static bool emit_debug_variables(FILE *file, const VirconIrNode *node, DebugEmission *debug) {
-  const WasmFunction *function = node->debug_frame;
-  size_t count = function->param_count + (node->debug_frame_locals ? function->local_count : 0);
+static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFunction *function,
+                                 bool include_locals, bool ranged, uint32_t address) {
+  size_t count = function->param_count + (include_locals ? function->local_count : 0);
   int64_t parameter_offset = 2, local_offset = -1;
   for (size_t i = 0; i < count; ++i) {
     bool parameter = i < function->param_count;
@@ -140,8 +149,12 @@ static bool emit_debug_variables(FILE *file, const VirconIrNode *node, DebugEmis
       parameter_offset += width;
     else
       local_offset -= width;
-    const char *name = function->debug_locals[i].name;
-    if (name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32))
+    const WasmDebugLocal *local = &function->debug_locals[i];
+    const char *name = local->name;
+    if (name == NULL || ranged != (local->range_count != 0) || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32))
+      continue;
+    bool available = !ranged || variable_has_location(local, address);
+    if (ranged && available == variable_has_location(local, debug->previous_wasm_address))
       continue;
     bool ambiguous = false;
     for (size_t other = 0; other < count; ++other)
@@ -158,9 +171,11 @@ static bool emit_debug_variables(FILE *file, const VirconIrNode *node, DebugEmis
       debug->variable_scope = true;
     }
     const char *type_name = type == WASM_VALUE_F32 ? "float" : "int";
-    if (function->debug_locals[i].is_unsigned)
+    if (local->is_unsigned)
       type_name = "uint";
-    if (fprintf(file, ";@var %s loc=BP%+" PRId64 " type=%s\n", name, offset, type_name) < 0)
+    int written = available ? fprintf(file, ";@var %s loc=BP%+" PRId64 " type=%s\n", name, offset, type_name)
+                            : fprintf(file, ";@var %s loc=- type=%s optimized-out\n", name, type_name);
+    if (written < 0)
       return false;
   }
   return true;
@@ -223,17 +238,29 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
       return false;
     debug->function = node->name;
   }
-  if (debug->variable_scope && node->kind == VIRCON_IR_NODE_INSTRUCTION &&
+  if (node->kind == VIRCON_IR_NODE_INSTRUCTION &&
       node->opcode == VIRCON_IR_OPCODE_POP && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
       node->operands[0].reg == VIRCON_IR_REGISTER_BP) {
-    if (fputs(";@scope }\n", file) < 0)
+    if (debug->variable_scope && fputs(";@scope }\n", file) < 0)
       return false;
     debug->variable_scope = false;
+    debug->ranged_frame = NULL;
+  }
+  if (debug->ranged_frame != NULL && node->kind == VIRCON_IR_NODE_INSTRUCTION &&
+      node->debug_wasm_address != debug->previous_wasm_address) {
+    /* A synthetic instruction with no verified offset ends any active home. */
+    if (!emit_debug_variables(file, debug, debug->ranged_frame, true, true, node->debug_wasm_address))
+      return false;
+    debug->previous_wasm_address = node->debug_wasm_address;
   }
   if (!emit_node(file, node))
     return false;
-  if (node->debug_frame != NULL && !emit_debug_variables(file, node, debug))
-    return false;
+  if (node->debug_frame != NULL) {
+    if (!emit_debug_variables(file, debug, node->debug_frame, node->debug_frame_locals, false, 0))
+      return false;
+    if (node->debug_frame_locals && node->debug_frame->has_debug_ranges)
+      debug->ranged_frame = node->debug_frame;
+  }
   if (node->debug_function_end) {
     if (debug->function == NULL || fprintf(file, ";@fn %s\n;@src -\n", debug->function) < 0)
       return false;
