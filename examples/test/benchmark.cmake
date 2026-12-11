@@ -463,11 +463,13 @@ foreach(example IN LISTS EXAMPLES)
         --wasm-only --out-dir "${example_build_dir}")
       set(wasm_file "${example_build_dir}/${project_file}.wasm")
     elseif(example STREQUAL "zig-boids")
-      message(STATUS "${example} Wasm build (Zig may compile its toolchain cache on the first run)")
+      # Keep Zig's caches outside work/, which is cleared on every run.
+      set(zig_cache_dir "${OUTPUT_DIR}/cache/${example}")
+      message(STATUS "${example} Wasm build (first run might need to compile its toolchain cache)")
       execute_process(
         COMMAND "${CMAKE_COMMAND}" -E env
-          "ZIG_GLOBAL_CACHE_DIR=${example_build_dir}/zig-global-cache"
-          "ZIG_LOCAL_CACHE_DIR=${example_build_dir}/zig-cache"
+          "ZIG_GLOBAL_CACHE_DIR=${zig_cache_dir}/global"
+          "ZIG_LOCAL_CACHE_DIR=${zig_cache_dir}/local"
           zig build wasm
         WORKING_DIRECTORY "${example_dir}"
         RESULT_VARIABLE build_result OUTPUT_VARIABLE build_output ERROR_VARIABLE build_error

@@ -64,6 +64,8 @@ case results (when Python and v32sim are available), `frames.csv` lists function
 `environment.txt` records tool identities, and `artifacts/` contains the
 measured assembly, binary, ROM and simulator profile where available. The
 collector replaces its `work/` and `artifacts/` subdirectories on each run.
+Zig keeps its compiler caches under `cache/zig-boids/` in the output directory,
+so repeat runs with the same output directory can reuse them.
 
 You can also run the collector directly, without configuring CTest:
 
