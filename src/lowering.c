@@ -638,7 +638,7 @@ static void assign_local_address_identity(Context *context, uint32_t local, cons
   }
 }
 /* Maps a Wasm parameter/local index to its compiler-defined frame slot. */
-static int local_slot(const WasmFunction *function, uint32_t index) {
+int vircon_frame_slot(const WasmFunction *function, uint32_t index) {
   uint32_t local;
   int slot = -1;
   if (index < function->param_count)
@@ -1204,7 +1204,7 @@ static bool word_access_is_proven_aligned(const Context *context, const WasmExpr
 
 /* Returns the high target word of a validated two-word i64 local. */
 static int i64_local_high_slot(const WasmFunction *function, uint32_t index) {
-  return local_slot(function, index) + (index < function->param_count ? 1 : -1);
+  return vircon_frame_slot(function, index) + (index < function->param_count ? 1 : -1);
 }
 /* Converts a function pointer within module storage to its Wasm index. */
 static size_t function_index(const WasmModule *module, const WasmFunction *function) {
@@ -2385,7 +2385,7 @@ static bool emit_loop_bound(Context *context, const LoopFastPath *plan, int reg)
   case LOOP_BOUND_CONSTANT:
     return emit(context, "  mov R%d, 0x%08X", reg, plan->bound_value);
   case LOOP_BOUND_LOCAL:
-    return load_slot(context, reg, local_slot(context->function, plan->bound_value));
+    return load_slot(context, reg, vircon_frame_slot(context->function, plan->bound_value));
   case LOOP_BOUND_ALIGNED_MEMORY:
     return emit(context, "  mov R%d, [%u]", reg, LINEAR_BASE + plan->bound_value / 4u);
   case LOOP_BOUND_NONE:
@@ -2407,7 +2407,7 @@ static bool emit_store_disjoint_guard(Context *context, const LoopFastPath *plan
   if (store->base_local == UINT32_MAX) {
     if (!emit(context, "  mov R2, 0"))
       return false;
-  } else if (!load_slot(context, 2, local_slot(context->function, store->base_local))) {
+  } else if (!load_slot(context, 2, vircon_frame_slot(context->function, store->base_local))) {
     return false;
   }
   /* Prove the entire recurrence nonwrapping before computing either its
@@ -2431,7 +2431,7 @@ static bool emit_store_disjoint_guard(Context *context, const LoopFastPath *plan
         !emit(context, "  igt R1, R4") || !emit(context, "  jt R1, %s", checked_label))
       return false;
     if (store->scaled &&
-        (!load_slot(context, 1, local_slot(context->function, plan->counter_local)) ||
+        (!load_slot(context, 1, vircon_frame_slot(context->function, plan->counter_local)) ||
          !emit(context, "  imul R1, %u", store->stride) || !emit(context, "  iadd R2, R1")))
       return false;
   }
@@ -2465,8 +2465,8 @@ static bool emit_store_disjoint_guard(Context *context, const LoopFastPath *plan
  * checked loop; success proves every planned affine access in every iteration.
  * Keeping the checked fallback is what preserves Wasm's exact trap order. */
 static bool emit_loop_fast_guard(Context *context, const LoopFastPath *plan, const char *checked_label) {
-  int counter_slot = local_slot(context->function, plan->counter_local);
-  int base_slot = local_slot(context->function, plan->base_local);
+  int counter_slot = vircon_frame_slot(context->function, plan->counter_local);
+  int base_slot = vircon_frame_slot(context->function, plan->base_local);
 
   if (!load_slot(context, 1, counter_slot) ||
       (plan->promote_loop_locals && !emit(context, "  mov R9, R1")))
@@ -2490,7 +2490,7 @@ static bool emit_loop_fast_guard(Context *context, const LoopFastPath *plan, con
 
   bool loaded_base = plan->scaled_index
       ? (plan->scaled_base_local == UINT32_MAX ? emit(context, "  mov R2, 0")
-          : load_slot(context, 2, local_slot(context->function, plan->scaled_base_local)))
+          : load_slot(context, 2, vircon_frame_slot(context->function, plan->scaled_base_local)))
       : load_slot(context, 2, base_slot);
   if (!loaded_base ||
       (plan->promote_loop_locals && !plan->scaled_index && !emit(context, "  mov R11, R2")))
@@ -2599,8 +2599,8 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
   }
   success = lower_expression(context, loop->children[0], &body_value);
   if (success && fast && plan->promote_loop_locals && plan->countdown_exit == NULL)
-    success = (plan->scaled_index || store_slot(context, local_slot(context->function, plan->base_local), 11)) &&
-              store_slot(context, local_slot(context->function, plan->counter_local), 9);
+    success = (plan->scaled_index || store_slot(context, vircon_frame_slot(context->function, plan->base_local), 11)) &&
+              store_slot(context, vircon_frame_slot(context->function, plan->counter_local), 9);
   context->fast_memory_active = false;
   context->fast_word_pointer_active = false;
   context->fast_scaled_index_active = false;
@@ -2621,7 +2621,7 @@ static bool cache_loop_invariant_words(Context *context, const LoopFastPath *pla
                                        int slot) {
   uint32_t offset = plan->invariant_words_offset;
   uint32_t maximum = context->memory_bytes - offset - 8;
-  return load_slot(context, 1, local_slot(context->function, plan->invariant_words_local)) &&
+  return load_slot(context, 1, vircon_frame_slot(context->function, plan->invariant_words_local)) &&
          emit(context, "  mov R3, R1") && emit(context, "  xor R3, 0x80000000") &&
          emit(context, "  igt R3, 0x%08X", maximum ^ 0x80000000u) &&
          emit(context, "  jt R3, %s", checked_label) &&
@@ -3402,7 +3402,7 @@ static bool make_fast_word_pointer(Context *context, const WasmExpr *expression,
     if (!parse_scaled_pointer(context, expression, context->fast_scaled_index_local, NULL, &scaled) ||
         scaled.scale != context->fast_scaled_scale || scaled.base_local != context->fast_scaled_base_local)
       return false;
-    Value result = {.slot = local_slot(context->function, context->fast_scaled_index_local),
+    Value result = {.slot = vircon_frame_slot(context->function, context->fast_scaled_index_local),
         .type = WASM_VALUE_I32, .present = true, .is_borrowed = true,
         .has_address_identity = true, .address_base_local = UINT32_MAX, .address_offset = scaled.offset};
     if (!fast_loop_covers_access(context, result, memory_offset, 4) ||
@@ -3410,7 +3410,7 @@ static bool make_fast_word_pointer(Context *context, const WasmExpr *expression,
       return false;
     if (scaled.has_tee) {
       Value alias = result;
-      alias.slot = local_slot(context->function, scaled.tee_local);
+      alias.slot = vircon_frame_slot(context->function, scaled.tee_local);
       alias.address_offset = scaled.tee_offset;
       /* R13 stores only the target address. Reconstruct the exact byte value
        * for observable local.tee side effects, even if all loads use R13. */
@@ -3431,7 +3431,7 @@ static bool make_fast_word_pointer(Context *context, const WasmExpr *expression,
       if (invariant.has_tee) {
         int64_t absolute_offset = (int64_t)invariant.tee_offset +
                                   context->fast_invariant_origin_offset;
-        Value alias = {.slot = local_slot(context->function, invariant.tee_local),
+        Value alias = {.slot = vircon_frame_slot(context->function, invariant.tee_local),
                        .type = WASM_VALUE_I32,
                        .present = true,
                        .is_borrowed = true,
@@ -3439,7 +3439,7 @@ static bool make_fast_word_pointer(Context *context, const WasmExpr *expression,
                        .address_base_local = context->fast_word_pointer_base_local,
                        .address_offset = (uint32_t)invariant.tee_offset};
         if (absolute_offset < INT32_MIN || absolute_offset > INT32_MAX ||
-            !load_slot(context, 1, local_slot(context->function,
+            !load_slot(context, 1, vircon_frame_slot(context->function,
                                               context->fast_word_pointer_base_local)) ||
             !emit(context, "  iadd R1, R12") ||
             (absolute_offset != 0 &&
@@ -3448,7 +3448,7 @@ static bool make_fast_word_pointer(Context *context, const WasmExpr *expression,
           return false;
         assign_local_address_identity(context, invariant.tee_local, &alias);
       }
-      *pointer = (Value){.slot = local_slot(context->function,
+      *pointer = (Value){.slot = vircon_frame_slot(context->function,
                                            invariant.has_tee ? invariant.tee_local
                                                              : context->fast_word_pointer_base_local),
                          .type = WASM_VALUE_I32,
@@ -3478,7 +3478,7 @@ static bool make_fast_word_pointer(Context *context, const WasmExpr *expression,
         !pointer->has_address_identity)
       return false;
   } else {
-    *pointer = (Value){.slot = local_slot(context->function, local),
+    *pointer = (Value){.slot = vircon_frame_slot(context->function, local),
                        .type = WASM_VALUE_I32,
                        .present = true,
                        .is_borrowed = true,
@@ -4279,7 +4279,7 @@ static bool lower_i64_load_store(Context *context, const WasmExpr *expression, V
 /* Lowers Zig's local.tee(i64.load) aggregate copy into a two-word local. */
 static bool lower_i64_load_store_local_tee(Context *context, const WasmExpr *expression, Value *value) {
   Value destination = {0}, source = {0}, high_word = {0}, destination_address = {0};
-  int local_low = local_slot(context->function, expression->index);
+  int local_low = vircon_frame_slot(context->function, expression->index);
   int local_high = i64_local_high_slot(context->function, expression->index);
 
   if (!lower_expression(context, expression->children[0], &destination) ||
@@ -4376,7 +4376,7 @@ static bool lower_i64_word_extract(Context *context, const WasmExpr *expression,
 /* Reads one i32 word from the validated compiler-owned two-word i64 local. */
 static bool lower_i64_local_word_extract(Context *context, const WasmExpr *expression, Value *value) {
   int result_slot = temp_slot(context);
-  int local_low = local_slot(context->function, expression->index);
+  int local_low = vircon_frame_slot(context->function, expression->index);
   int local_high = i64_local_high_slot(context->function, expression->index);
   if (result_slot == 0 || !extract_i64_word(context, local_low, local_high, expression->i64_value) ||
       !store_slot(context, result_slot, 1))
@@ -4391,7 +4391,7 @@ static bool lower_i64_local_word_extract(Context *context, const WasmExpr *expre
 static bool lower_i64_local_tee_word_extract(Context *context, const WasmExpr *expression, Value *value) {
   Value pointer = {0}, high_word = {0};
   int result_slot = temp_slot(context);
-  int local_low = local_slot(context->function, expression->index);
+  int local_low = vircon_frame_slot(context->function, expression->index);
   int local_high = i64_local_high_slot(context->function, expression->index);
 
   if (result_slot == 0 || !lower_expression(context, expression->children[0], &pointer) || !pointer.present ||
@@ -5554,7 +5554,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
   case WASM_EXPR_LOCAL_GET: {
     if (local_value_type(context->function, expression->index) == WASM_VALUE_I64) {
       Value result = {0};
-      if (!reserve_i64_value(context, &result) || !load_slot(context, 1, local_slot(context->function, expression->index)) ||
+      if (!reserve_i64_value(context, &result) || !load_slot(context, 1, vircon_frame_slot(context->function, expression->index)) ||
           !store_slot(context, result.slot, 1) || !load_slot(context, 1, i64_local_high_slot(context->function, expression->index)) ||
           !store_slot(context, result.high_slot, 1))
         return false;
@@ -5572,7 +5572,7 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
       value->address_base_local = expression->index;
       return true;
     }
-    value->slot = local_slot(context->function, expression->index);
+    value->slot = vircon_frame_slot(context->function, expression->index);
     value->present = true;
     value->is_borrowed = true;
     value->type = local_value_type(context->function, expression->index);
@@ -5625,10 +5625,10 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
     }
     if (local_value_type(context->function, expression->index) == WASM_VALUE_I64) {
       if (left.type != WASM_VALUE_I64 || !load_slot(context, 1, left.slot) ||
-          !store_slot(context, local_slot(context->function, expression->index), 1) || !load_slot(context, 1, left.high_slot) ||
+          !store_slot(context, vircon_frame_slot(context->function, expression->index), 1) || !load_slot(context, 1, left.high_slot) ||
           !store_slot(context, i64_local_high_slot(context->function, expression->index), 1))
         return false;
-    } else if (!load_value(context, 1, left) || !store_slot(context, local_slot(context->function, expression->index), 1))
+    } else if (!load_value(context, 1, left) || !store_slot(context, vircon_frame_slot(context->function, expression->index), 1))
       return false;
     /* Keep the guarded native pointer synchronized with the actual Wasm
      * induction-local assignment. Updating here, rather than at a branch,
@@ -6053,8 +6053,8 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
         if (expression == context->fast_loop_countdown_exit)
           return fresh_label(context, "countdown_continue", end, sizeof(end)) &&
                  lower_condition_branch(context, expression->children[0], end, false) &&
-                 store_slot(context, local_slot(context->function, context->fast_loop_base_local), 11) &&
-                 store_slot(context, local_slot(context->function, context->fast_loop_counter_local), 9) &&
+                 store_slot(context, vircon_frame_slot(context->function, context->fast_loop_base_local), 11) &&
+                 store_slot(context, vircon_frame_slot(context->function, context->fast_loop_counter_local), 9) &&
                  emit(context, "  jmp %s", target) && emit_label(context, end);
         bool success = lower_condition_branch(context, expression->children[0], target, true);
         if (success)
@@ -6214,7 +6214,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   program->nodes[reservation].frame_outgoing_words = (uint32_t)outgoing_slots;
   if (!initialize_function_locals(&context, local_words))
     goto done;
-  if (context.emit_debug && function->debug_locals != NULL) {
+  if (context.emit_debug && (function->debug_locals != NULL || function->debug_variable_count != 0)) {
     bool stable_locals = options->stable_debug_locals;
     VirconIrNode *frame = &program->nodes[stable_locals ? program->count - 1 : bp_initialized];
     frame->debug_frame = function;

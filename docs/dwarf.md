@@ -72,11 +72,12 @@ function, the compiler exposes its native frame slot after the prologue. Use
 `--input-optimization=none` to preserve the input parameter indices for this
 lookup.
 
-With `-O0`, the compiler also follows DWARF location-list ranges that place
-a source parameter in the same Wasm parameter slot. It uses verified Wasm
-instruction offsets for these ranges. Once a parameter is visible, gaps
-display as `<optimized out>` until a supported location resumes. An
-operand-stack location is one example of a gap.
+With `-O0`, the compiler also follows source parameters across DWARF
+location-list ranges. A parameter can move between Wasm parameter and
+local slots. The compiler uses verified Wasm instruction offsets to select
+its native frame slot. Once a parameter is visible, gaps display as
+`<optimized out>` until a supported location resumes. An operand-stack
+location is one example of a gap.
 
 `-g` exposes named, unmodified `i32` and `f32` parameters from the Wasm name
 section as a fallback. When backend passes are disabled with `-O0`, it also
@@ -84,10 +85,9 @@ exposes named Wasm scalar locals in their initialized frame slots. Assemble
 with `v32as -g` and keep the `.vbin.vars` sidecar beside the ROM. Break inside
 the function after its prologue and run `info locals` or `print NAME` in v32sim.
 
-Source lexical scopes, split i64 values and values that move between storage
-slots need richer location records. This includes Clang's usual `-O0`
-source variables stored in its Wasm linear-memory stack, whose byte offsets
-require a different location description. Those DWARF locations are omitted.
+DWARF records for nested lexical scopes, split i64 values and values stored
+on the Wasm linear-memory stack are omitted. Clang commonly uses the
+linear-memory stack for source variables at `-O0`.
 
 ### Source paths from another build
 

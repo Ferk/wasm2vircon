@@ -184,19 +184,26 @@ typedef struct WasmExpr {
   size_t child_count;
 } WasmExpr;
 
-/* One Wasm function, including imports and its compiler-owned body tree. */
 typedef struct WasmDebugRange {
-  uint32_t start, end;
+  uint32_t start, end, local;
 } WasmDebugRange;
 
 typedef struct WasmDebugLocal {
   char *name;
   bool is_unsigned;
-  bool from_dwarf;
-  WasmDebugRange *ranges;
-  size_t range_count;
 } WasmDebugLocal;
 
+/* Ranges belong to a source variable, which may occupy several Wasm slots. */
+typedef struct WasmDebugVariable {
+  size_t die_offset;
+  char *name;
+  WasmValueType type;
+  bool is_unsigned;
+  WasmDebugRange *ranges;
+  size_t range_count;
+} WasmDebugVariable;
+
+/* One Wasm function, including imports and its compiler-owned body tree. */
 typedef struct WasmFunction {
   /* Stable Wasm function index, including imports. */
   size_t index;
@@ -215,7 +222,8 @@ typedef struct WasmFunction {
   WasmValueType *locals;
   /* Optional debugger identifiers and types, indexed like local.get. */
   WasmDebugLocal *debug_locals;
-  bool has_debug_ranges;
+  WasmDebugVariable *debug_variables;
+  size_t debug_variable_count;
   size_t local_count;
   WasmExpr *body;
 } WasmFunction;

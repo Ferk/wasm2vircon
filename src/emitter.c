@@ -7,7 +7,7 @@
  */
 
 #include "emitter.h"
-#include "wasm_module.h"
+#include "lowering.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -127,57 +127,67 @@ typedef struct DebugEmission {
   uint32_t previous_wasm_address;
 } DebugEmission;
 
-static bool variable_has_location(const WasmDebugLocal *local, uint32_t address) {
-  for (size_t i = 0; i < local->range_count && local->ranges[i].start <= address; ++i)
-    if (address < local->ranges[i].end)
-      return true;
-  return false;
+static uint32_t variable_local_at(const WasmDebugVariable *variable, uint32_t address) {
+  for (size_t i = 0; i < variable->range_count && variable->ranges[i].start <= address; ++i)
+    if (address < variable->ranges[i].end)
+      return variable->ranges[i].local;
+  return UINT32_MAX;
 }
 
-/* Parameter words grow above BP, while locals grow below it. An i64
- * occupies two words even though it has no scalar debugger record. */
-static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFunction *function,
-                                 bool include_locals, bool ranged, uint32_t address) {
+static size_t count_source_variables(const WasmFunction *function, const char *name) {
+  size_t count = 0;
+  for (size_t i = 0; i < function->debug_variable_count; ++i)
+    count += strcmp(function->debug_variables[i].name, name) == 0;
+  return count;
+}
+
+static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction *function,
+                            const char *name, WasmValueType type, bool is_unsigned, uint32_t local) {
+  if (!debug->variable_scope) {
+    if (fputs(";@scope {\n", file) < 0)
+      return false;
+    debug->variable_scope = true;
+  }
+  const char *type_name = type == WASM_VALUE_F32 ? "float" : is_unsigned ? "uint" : "int";
+  if (local == UINT32_MAX)
+    return fprintf(file, ";@var %s loc=- type=%s optimized-out\n", name, type_name) >= 0;
+  return fprintf(file, ";@var %s loc=BP%+d type=%s\n", name, vircon_frame_slot(function, local), type_name) >= 0;
+}
+
+static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFunction *function, bool include_locals) {
+  if (function->debug_locals == NULL)
+    return true;
   size_t count = function->param_count + (include_locals ? function->local_count : 0);
-  int64_t parameter_offset = 2, local_offset = -1;
   for (size_t i = 0; i < count; ++i) {
-    bool parameter = i < function->param_count;
-    WasmValueType type = parameter ? function->params[i] : function->locals[i - function->param_count];
-    int64_t offset = parameter ? parameter_offset : local_offset;
-    int64_t width = type == WASM_VALUE_I64 ? 2 : 1;
-    if (parameter)
-      parameter_offset += width;
-    else
-      local_offset -= width;
     const WasmDebugLocal *local = &function->debug_locals[i];
-    const char *name = local->name;
-    if (name == NULL || ranged != (local->range_count != 0) || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32))
-      continue;
-    bool available = !ranged || variable_has_location(local, address);
-    if (ranged && available == variable_has_location(local, debug->previous_wasm_address))
+    WasmValueType type = i < function->param_count ? function->params[i] : function->locals[i - function->param_count];
+    if (local->name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32) ||
+        count_source_variables(function, local->name) == 1)
       continue;
     bool ambiguous = false;
     for (size_t other = 0; other < count; ++other)
       if (other != i && function->debug_locals[other].name != NULL &&
-          strcmp(name, function->debug_locals[other].name) == 0) {
+          strcmp(local->name, function->debug_locals[other].name) == 0) {
         ambiguous = true;
         break;
       }
-    if (ambiguous)
-      continue;
-    if (!debug->variable_scope) {
-      if (fputs(";@scope {\n", file) < 0)
-        return false;
-      debug->variable_scope = true;
-    }
-    const char *type_name = type == WASM_VALUE_F32 ? "float" : "int";
-    if (local->is_unsigned)
-      type_name = "uint";
-    int written = available ? fprintf(file, ";@var %s loc=BP%+" PRId64 " type=%s\n", name, offset, type_name)
-                            : fprintf(file, ";@var %s loc=- type=%s optimized-out\n", name, type_name);
-    if (written < 0)
+    if (!ambiguous && !emit_debug_home(file, debug, function, local->name, type, local->is_unsigned, (uint32_t)i))
       return false;
   }
+  return true;
+}
+
+static bool emit_ranged_variables(FILE *file, DebugEmission *debug, uint32_t address) {
+  const WasmFunction *function = debug->ranged_frame;
+  for (size_t i = 0; i < function->debug_variable_count; ++i) {
+    const WasmDebugVariable *variable = &function->debug_variables[i];
+    uint32_t local = variable_local_at(variable, address);
+    if (local != variable_local_at(variable, debug->previous_wasm_address) &&
+        count_source_variables(function, variable->name) == 1 &&
+        !emit_debug_home(file, debug, function, variable->name, variable->type, variable->is_unsigned, local))
+      return false;
+  }
+  debug->previous_wasm_address = address;
   return true;
 }
 
@@ -249,16 +259,15 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
   if (debug->ranged_frame != NULL && node->kind == VIRCON_IR_NODE_INSTRUCTION &&
       node->debug_wasm_address != debug->previous_wasm_address) {
     /* A synthetic instruction with no verified offset ends any active home. */
-    if (!emit_debug_variables(file, debug, debug->ranged_frame, true, true, node->debug_wasm_address))
+    if (!emit_ranged_variables(file, debug, node->debug_wasm_address))
       return false;
-    debug->previous_wasm_address = node->debug_wasm_address;
   }
   if (!emit_node(file, node))
     return false;
   if (node->debug_frame != NULL) {
-    if (!emit_debug_variables(file, debug, node->debug_frame, node->debug_frame_locals, false, 0))
+    if (!emit_debug_variables(file, debug, node->debug_frame, node->debug_frame_locals))
       return false;
-    if (node->debug_frame_locals && node->debug_frame->has_debug_ranges)
+    if (node->debug_frame_locals && node->debug_frame->debug_variable_count != 0)
       debug->ranged_frame = node->debug_frame;
   }
   if (node->debug_function_end) {
