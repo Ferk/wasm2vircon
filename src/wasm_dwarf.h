@@ -42,6 +42,11 @@ typedef struct WasmDwarfLineRow {
   const struct WasmDwarfLineRow *statement;
 } WasmDwarfLineRow;
 
+typedef struct WasmDwarfSection {
+  const unsigned char *bytes;
+  size_t size;
+} WasmDwarfSection;
+
 /* DWARF metadata retained outside Binaryen-owned module state. */
 typedef struct WasmDwarfInfo {
   bool present;
@@ -56,7 +61,18 @@ typedef struct WasmDwarfInfo {
   WasmDwarfLineRow *rows;
   size_t row_count;
   size_t code_offset;
+  /* Borrow the original bytes until frontend decoding completes. */
+  WasmDwarfSection debug_info, debug_abbrev, debug_str, debug_loc;
 } WasmDwarfInfo;
+
+typedef enum WasmDwarfScalarKind {
+  WASM_DWARF_SIGNED, WASM_DWARF_UNSIGNED, WASM_DWARF_FLOAT
+} WasmDwarfScalarKind;
+
+typedef bool (*WasmDwarfParameterVisitor)(void *context, WasmCodeSpan body, uint32_t local,
+                                         const char *name, WasmDwarfScalarKind kind);
+/* Visits direct scalar parameters whose locations cover the whole function. */
+bool wasm_dwarf_visit_parameters(const WasmDwarfInfo *info, WasmDwarfParameterVisitor visit, void *context);
 
 /* Builds a byte-for-byte core/custom module view with DWARF sections omitted. */
 bool wasm_dwarf_prepare_input(const char *contents, size_t size, char **filtered, size_t *filtered_size,

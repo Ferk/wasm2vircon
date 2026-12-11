@@ -614,6 +614,15 @@ bool wasm_dwarf_prepare_input(const char *contents, size_t size, char **filtered
         memcpy(name, custom.bytes + custom.offset, name_length);
         name[name_length] = '\0';
         custom.offset += name_length;
+        WasmDwarfSection payload = {custom.bytes + custom.offset, custom.size - custom.offset};
+        if (strcmp(name, ".debug_info") == 0)
+          info->debug_info = payload;
+        else if (strcmp(name, ".debug_abbrev") == 0)
+          info->debug_abbrev = payload;
+        else if (strcmp(name, ".debug_str") == 0)
+          info->debug_str = payload;
+        else if (strcmp(name, ".debug_loc") == 0)
+          info->debug_loc = payload;
         omit = is_dwarf_section_name(name);
         if (omit && !append_section_name(info, name, diagnostics)) {
           free(name);
@@ -710,4 +719,250 @@ void wasm_dwarf_dispose(WasmDwarfInfo *info) {
   free(info->line_error);
   dispose_rows(info->rows, info->row_count);
   memset(info, 0, sizeof(*info));
+}
+
+/* The variable reader handles the DWARF32 v4 forms used by linked Wasm.
+ * Other forms abandon that CU without affecting translation or line data. */
+enum {
+  DW_TAG_parameter = 0x05, DW_TAG_unit = 0x11, DW_TAG_base_type = 0x24, DW_TAG_function = 0x2e,
+  DW_AT_location = 0x02, DW_AT_name = 0x03, DW_AT_size = 0x0b, DW_AT_low_pc = 0x11,
+  DW_AT_high_pc = 0x12, DW_AT_start_scope = 0x2c, DW_AT_encoding = 0x3e, DW_AT_type = 0x49,
+  DW_FORM_addr = 0x01, DW_FORM_data2 = 0x05, DW_FORM_data4 = 0x06, DW_FORM_data8 = 0x07,
+  DW_FORM_string = 0x08, DW_FORM_data1 = 0x0b, DW_FORM_flag = 0x0c, DW_FORM_sdata = 0x0d,
+  DW_FORM_strp = 0x0e, DW_FORM_udata = 0x0f, DW_FORM_ref4 = 0x13, DW_FORM_sec_offset = 0x17,
+  DW_FORM_exprloc = 0x18, DW_FORM_flag_present = 0x19,
+  DW_OP_WASM_location = 0xed, DW_OP_stack_value = 0x9f,
+  DW_ATE_float = 4, DW_ATE_signed = 5, DW_ATE_unsigned = 7
+};
+
+typedef struct DwarfValue {
+  uint32_t number;
+  WasmDwarfSection bytes;
+} DwarfValue;
+
+typedef struct DwarfParameterDie {
+  uint32_t tag, low, high, type, encoding, size;
+  bool children, has_low, has_high, absolute_high, has_type;
+  const char *name;
+  WasmDwarfSection location;
+  uint32_t loc_offset;
+  bool has_loc_offset, has_start_scope;
+} DwarfParameterDie;
+
+static const char *dwarf_section_string(WasmDwarfSection section, size_t offset) {
+  if (offset >= section.size || memchr(section.bytes + offset, 0, section.size - offset) == NULL)
+    return NULL;
+  return (const char *)section.bytes + offset;
+}
+
+static bool read_die_value(Reader *data, uint32_t form, DwarfValue *value) {
+  uint8_t byte;
+  uint16_t half;
+  int32_t signed_value;
+  switch (form) {
+  case DW_FORM_data1: case DW_FORM_flag:
+    if (!read_u8(data, &byte))
+      return false;
+    value->number = byte;
+    return true;
+  case DW_FORM_data2:
+    if (!read_u16(data, &half))
+      return false;
+    value->number = half;
+    return true;
+  case DW_FORM_addr: case DW_FORM_data4: case DW_FORM_strp: case DW_FORM_ref4: case DW_FORM_sec_offset:
+    return read_u32(data, &value->number);
+  case DW_FORM_udata:
+    return read_uleb32(data, &value->number);
+  case DW_FORM_sdata:
+    if (!read_sleb32(data, &signed_value))
+      return false;
+    value->number = (uint32_t)signed_value;
+    return true;
+  case DW_FORM_flag_present:
+    value->number = 1;
+    return true;
+  case DW_FORM_data8:
+    if (data->size - data->offset < 8)
+      return false;
+    data->offset += 8;
+    return true;
+  case DW_FORM_string: {
+    const char *name = dwarf_section_string((WasmDwarfSection){data->bytes, data->size}, data->offset);
+    if (name == NULL)
+      return false;
+    size_t size = strlen(name) + 1;
+    value->bytes = (WasmDwarfSection){data->bytes + data->offset, size};
+    data->offset += size;
+    return true;
+  }
+  case DW_FORM_exprloc:
+    if (!read_uleb32(data, &value->number) || value->number > data->size - data->offset)
+      return false;
+    value->bytes = (WasmDwarfSection){data->bytes + data->offset, value->number};
+    data->offset += value->number;
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool read_parameter_die(Reader *data, Reader abbrev, WasmDwarfSection strings, DwarfParameterDie *die) {
+  uint32_t wanted, code, tag;
+  uint8_t children;
+  if (!read_uleb32(data, &wanted))
+    return false;
+  if (wanted == 0)
+    return true;
+  while (read_uleb32(&abbrev, &code) && code != 0 &&
+         read_uleb32(&abbrev, &tag) && read_u8(&abbrev, &children)) {
+    uint32_t attr, form;
+    while (read_uleb32(&abbrev, &attr) && read_uleb32(&abbrev, &form)) {
+      if (attr == 0 || form == 0) {
+        if (attr != 0 || form != 0)
+          return false;
+        if (code != wanted)
+          break;
+        die->tag = tag;
+        die->children = children != 0;
+        return true;
+      }
+      if (code != wanted)
+        continue;
+      DwarfValue v = {0};
+      if (!read_die_value(data, form, &v))
+        return false;
+      switch (attr) {
+      case DW_AT_name:
+        if (form == DW_FORM_strp)
+          die->name = dwarf_section_string(strings, v.number);
+        else if (form == DW_FORM_string)
+          die->name = (const char *)v.bytes.bytes;
+        break;
+      case DW_AT_low_pc:
+        die->has_low = form == DW_FORM_addr;
+        die->low = v.number;
+        break;
+      case DW_AT_high_pc:
+        die->has_high = form == DW_FORM_addr || form == DW_FORM_data4 || form == DW_FORM_udata;
+        die->absolute_high = form == DW_FORM_addr;
+        die->high = v.number;
+        break;
+      case DW_AT_type:
+        die->has_type = form == DW_FORM_ref4;
+        die->type = v.number;
+        break;
+      case DW_AT_start_scope: die->has_start_scope = true; break;
+      case DW_AT_encoding: die->encoding = v.number; break;
+      case DW_AT_size: die->size = v.number; break;
+      case DW_AT_location:
+        die->location = form == DW_FORM_exprloc ? v.bytes : (WasmDwarfSection){0};
+        die->has_loc_offset = form == DW_FORM_sec_offset;
+        die->loc_offset = v.number;
+        break;
+      default: break;
+      }
+    }
+  }
+  return false;
+}
+
+/* A single location-list entry may be treated like an inline location when
+ * it covers the entire function. Shorter or changing ranges need IR range
+ * tracking, so the fixed-home emitter cannot publish them. */
+static WasmDwarfSection full_parameter_location(WasmDwarfSection locations,
+                                               const DwarfParameterDie *die, uint32_t base, WasmCodeSpan body) {
+  if (!die->has_loc_offset)
+    return die->location;
+  if (die->loc_offset >= locations.size)
+    return (WasmDwarfSection){0};
+  Reader list = {locations.bytes, locations.size, die->loc_offset};
+  uint32_t low, high, end_low, end_high;
+  uint16_t size;
+  if (!read_u32(&list, &low) || !read_u32(&list, &high) || low == UINT32_MAX ||
+      (uint64_t)base + low != body.start || (uint64_t)base + high != body.end ||
+      !read_u16(&list, &size) || size > list.size - list.offset)
+    return (WasmDwarfSection){0};
+  WasmDwarfSection expr = {list.bytes + list.offset, size};
+  list.offset += size;
+  if (!read_u32(&list, &end_low) || !read_u32(&list, &end_high) || end_low != 0 || end_high != 0)
+    return (WasmDwarfSection){0};
+  return expr;
+}
+
+static bool visit_parameter_unit(const WasmDwarfInfo *info, Reader unit, size_t unit_start,
+                                 Reader abbrev, WasmDwarfParameterVisitor visit, void *context) {
+  size_t depth = 0, function_depth = SIZE_MAX;
+  size_t first_die = unit.offset;
+  uint32_t base = 0;
+  WasmCodeSpan body = {0};
+  while (unit.offset < unit.size) {
+    DwarfParameterDie die = {0};
+    if (!read_parameter_die(&unit, abbrev, info->debug_str, &die))
+      break;
+    if (die.tag == 0) {
+      if (depth == 0)
+        break;
+      if (--depth == function_depth)
+        function_depth = SIZE_MAX;
+      continue;
+    }
+    if (depth == 0) {
+      if (die.tag != DW_TAG_unit || !die.children)
+        break;
+      base = die.has_low ? die.low : 0;
+    }
+    if (die.tag == DW_TAG_function && die.children && die.has_low && die.has_high && depth == 1) {
+      uint64_t end = die.absolute_high ? die.high : (uint64_t)die.low + die.high;
+      if (end > die.low && end <= UINT32_MAX) {
+        body = (WasmCodeSpan){die.low, (uint32_t)end};
+        function_depth = depth;
+      }
+    }
+    if (die.tag == DW_TAG_parameter && function_depth != SIZE_MAX && depth == function_depth + 1 &&
+        die.name != NULL && die.has_type && !die.has_start_scope &&
+        die.type >= first_die - unit_start && die.type < unit.size - unit_start) {
+      WasmDwarfSection location = full_parameter_location(info->debug_loc, &die, base, body);
+      Reader expr = {location.bytes, location.size, 0};
+      uint8_t opcode, storage, end;
+      uint32_t local;
+      Reader type = {unit.bytes, unit.size, unit_start + die.type};
+      DwarfParameterDie scalar = {0};
+      if (read_u8(&expr, &opcode) && opcode == DW_OP_WASM_location &&
+          read_u8(&expr, &storage) && storage == 0 && read_uleb32(&expr, &local) &&
+          read_u8(&expr, &end) && end == DW_OP_stack_value && expr.offset == expr.size &&
+          read_parameter_die(&type, abbrev, info->debug_str, &scalar) &&
+          scalar.tag == DW_TAG_base_type && scalar.size == 4) {
+        if ((scalar.encoding == DW_ATE_signed || scalar.encoding == DW_ATE_unsigned ||
+             scalar.encoding == DW_ATE_float) &&
+            !visit(context, body, local, die.name, scalar.encoding == DW_ATE_float ? WASM_DWARF_FLOAT :
+                   scalar.encoding == DW_ATE_unsigned ? WASM_DWARF_UNSIGNED : WASM_DWARF_SIGNED))
+          return false;
+      }
+    }
+    if (die.children)
+      ++depth;
+  }
+  return true;
+}
+
+bool wasm_dwarf_visit_parameters(const WasmDwarfInfo *info, WasmDwarfParameterVisitor visit, void *context) {
+  Reader units = {info->debug_info.bytes, info->debug_info.size, 0};
+  while (units.offset < units.size) {
+    size_t start = units.offset;
+    uint32_t length, abbrev_offset;
+    uint16_t version;
+    uint8_t address_size;
+    if (!read_u32(&units, &length) || length >= 0xfffffff0u || length > units.size - units.offset)
+      break;
+    Reader unit = {units.bytes, units.offset + length, units.offset};
+    units.offset = unit.size;
+    if (!read_u16(&unit, &version) || version != 4 || !read_u32(&unit, &abbrev_offset) ||
+        !read_u8(&unit, &address_size) || address_size != 4 || abbrev_offset >= info->debug_abbrev.size)
+      continue;
+    Reader abbrev = {info->debug_abbrev.bytes, info->debug_abbrev.size, abbrev_offset};
+    if (!visit_parameter_unit(info, unit, start, abbrev, visit, context))
+      return false;
+  }
+  return true;
 }

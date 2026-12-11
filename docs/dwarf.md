@@ -63,18 +63,27 @@ Functions whose instructions or operands change, or whose different
 encodings cannot be verified, keep their function-entry anchors. Startup and
 shared runtime code have no source location.
 
-### Inspecting named Wasm locals
+### Inspecting parameters and locals
+
+`-g` reads source names and types for signed 32-bit, unsigned 32-bit, and
+32-bit floating-point parameters from linked DWARF32 v4 with a usable line
+table. The DWARF location must identify an unmodified Wasm parameter for the
+whole function, either directly or through a single full-function
+location-list entry. The compiler checks the function's original body range
+and parameter type before using its native frame slot. Use
+`--input-optimization=none` to preserve the input parameter indices for this
+lookup.
 
 `-g` exposes named, unmodified `i32` and `f32` parameters from the Wasm name
-section. When backend passes are disabled with `-O0`, it also exposes named
-scalar locals in their initialized frame slots. Assemble with `v32as -g`
-and keep the `.vbin.vars` sidecar beside the ROM. Break inside the function
-after its prologue and run `info locals` or `print NAME` in v32sim.
+section as a fallback. When backend passes are disabled with `-O0`, it also
+exposes named Wasm scalar locals in their initialized frame slots. Assemble
+with `v32as -g` and keep the `.vbin.vars` sidecar beside the ROM. Break inside
+the function after its prologue and run `info locals` or `print NAME` in v32sim.
 
-These are function-scoped Wasm names and types. Source-language scopes, signed
-or pointer types, split i64 values and locals that change homes need richer
-location information. The compiler omits records whose locations it cannot
-describe.
+Source lexical scopes, split i64 values and locations that change during a
+function need richer location records. This includes Clang's usual `-O0`
+source variables stored in its Wasm linear-memory stack, whose byte offsets
+require a different location description. Those DWARF locations are omitted.
 
 ### Source paths from another build
 

@@ -6213,7 +6213,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   program->nodes[reservation].frame_outgoing_words = (uint32_t)outgoing_slots;
   if (!initialize_function_locals(&context, local_words))
     goto done;
-  if (context.emit_debug && function->debug_local_names != NULL) {
+  if (context.emit_debug && function->debug_locals != NULL) {
     bool stable_locals = options->stable_debug_locals;
     VirconIrNode *frame = &program->nodes[stable_locals ? program->count - 1 : bp_initialized];
     frame->debug_frame = function;

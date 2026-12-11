@@ -140,13 +140,13 @@ static bool emit_debug_variables(FILE *file, const VirconIrNode *node, DebugEmis
       parameter_offset += width;
     else
       local_offset -= width;
-    const char *name = function->debug_local_names[i];
+    const char *name = function->debug_locals[i].name;
     if (name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32))
       continue;
     bool ambiguous = false;
     for (size_t other = 0; other < count; ++other)
-      if (other != i && function->debug_local_names[other] != NULL &&
-          strcmp(name, function->debug_local_names[other]) == 0) {
+      if (other != i && function->debug_locals[other].name != NULL &&
+          strcmp(name, function->debug_locals[other].name) == 0) {
         ambiguous = true;
         break;
       }
@@ -157,8 +157,10 @@ static bool emit_debug_variables(FILE *file, const VirconIrNode *node, DebugEmis
         return false;
       debug->variable_scope = true;
     }
-    if (fprintf(file, ";@var %s loc=BP%+" PRId64 " type=%s\n", name, offset,
-                type == WASM_VALUE_F32 ? "float" : "int") < 0)
+    const char *type_name = type == WASM_VALUE_F32 ? "float" : "int";
+    if (function->debug_locals[i].is_unsigned)
+      type_name = "uint";
+    if (fprintf(file, ";@var %s loc=BP%+" PRId64 " type=%s\n", name, offset, type_name) < 0)
       return false;
   }
   return true;

@@ -1728,6 +1728,21 @@ static bool usable_debug_name(const char *name) {
          strncmp(prefix, "__function_", sizeof("__function_") - 1) != 0;
 }
 
+static bool set_debug_local(WasmFunction *function, size_t index, const char *name, bool is_unsigned) {
+  if (function->debug_locals == NULL) {
+    size_t count = function->param_count + function->local_count;
+    function->debug_locals = calloc(count, sizeof(*function->debug_locals));
+    if (function->debug_locals == NULL)
+      return false;
+  }
+  char *copy = copy_string(name);
+  if (copy == NULL)
+    return false;
+  free(function->debug_locals[index].name);
+  function->debug_locals[index] = (WasmDebugLocal){copy, is_unsigned};
+  return true;
+}
+
 /* Preserve only names that can be emitted unquoted in a V32DBG record. */
 static bool read_debug_local_names(BinaryenFunctionRef source, WasmFunction *function) {
   size_t count = function->param_count + function->local_count;
@@ -1735,16 +1750,37 @@ static bool read_debug_local_names(BinaryenFunctionRef source, WasmFunction *fun
     if (!BinaryenFunctionHasLocalName(source, (BinaryenIndex)i))
       continue;
     const char *name = BinaryenFunctionGetLocalName(source, (BinaryenIndex)i);
-    if (!usable_debug_name(name))
-      continue;
-    if (function->debug_local_names == NULL) {
-      function->debug_local_names = calloc(count, sizeof(*function->debug_local_names));
-      if (function->debug_local_names == NULL)
-        return false;
-    }
-    function->debug_local_names[i] = copy_string(name);
-    if (function->debug_local_names[i] == NULL)
+    if (usable_debug_name(name) && !set_debug_local(function, i, name, false))
       return false;
+  }
+  return true;
+}
+
+typedef struct DwarfParameterContext {
+  const WasmDwarfInfo *dwarf;
+  WasmModule *module;
+} DwarfParameterContext;
+
+/* Only an exact original body and a matching parameter type establish a
+ * fixed native frame slot. A source name takes precedence over a Wasm name. */
+static bool bind_dwarf_parameter(void *opaque, WasmCodeSpan body, uint32_t local,
+                                 const char *name, WasmDwarfScalarKind kind) {
+  DwarfParameterContext *context = opaque;
+  if (!usable_debug_name(name))
+    return true;
+  for (size_t i = 0; i < context->dwarf->function_count; ++i) {
+    const WasmDwarfFunctionLocation *location = &context->dwarf->functions[i];
+    if (location->body.start != body.start || location->body.end != body.end)
+      continue;
+    if (location->function_name == NULL)
+      return true;
+    const WasmFunction *function = wasm_module_find_function(context->module, location->function_name);
+    WasmValueType expected = kind == WASM_DWARF_FLOAT ? WASM_VALUE_F32 : WASM_VALUE_I32;
+    if (function == NULL || function->is_import || local >= function->param_count ||
+        function->params[local] != expected)
+      return true;
+    return set_debug_local(&context->module->functions[function->index], local, name,
+                           kind == WASM_DWARF_UNSIGNED);
   }
   return true;
 }
@@ -1752,8 +1788,8 @@ static bool read_debug_local_names(BinaryenFunctionRef source, WasmFunction *fun
 /* A loop fast path can keep an updated parameter in a register until exit. */
 static void discard_mutable_parameter_names(WasmFunction *function, const WasmExpr *expr) {
   if (expr->kind == WASM_EXPR_LOCAL_SET && expr->index < function->param_count) {
-    free(function->debug_local_names[expr->index]);
-    function->debug_local_names[expr->index] = NULL;
+    free(function->debug_locals[expr->index].name);
+    function->debug_locals[expr->index].name = NULL;
   }
   for (size_t i = 0; i < expr->child_count; ++i)
     discard_mutable_parameter_names(function, expr->children[i]);
@@ -2424,8 +2460,16 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
       diagnostics_error(diagnostics, "out of memory retaining Wasm local names");
       goto fail;
     }
-    if (out->debug_local_names != NULL)
-      discard_mutable_parameter_names(out, out->body);
+  }
+  DwarfParameterContext parameters = {&dwarf, module};
+  if (contents != NULL && !normalized_input && !wasm_dwarf_visit_parameters(&dwarf, bind_dwarf_parameter, &parameters)) {
+    diagnostics_error(diagnostics, "out of memory retaining DWARF parameters");
+    goto fail;
+  }
+  for (index = 0; index < module->function_count; ++index) {
+    WasmFunction *function = &module->functions[index];
+    if (function->debug_locals != NULL)
+      discard_mutable_parameter_names(function, function->body);
   }
   if (!read_data_segments(source, module, metadata.active_data_offsets_are_i32_const, diagnostics))
     goto fail;
@@ -2461,10 +2505,10 @@ void wasm_module_dispose(WasmModule *module) {
       free(f->import_name);
       free(f->params);
       free(f->locals);
-      if (f->debug_local_names != NULL) {
+      if (f->debug_locals != NULL) {
         for (size_t i = 0; i < f->param_count + f->local_count; ++i)
-          free(f->debug_local_names[i]);
-        free(f->debug_local_names);
+          free(f->debug_locals[i].name);
+        free(f->debug_locals);
       }
       free_expression(f->body);
     }

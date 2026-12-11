@@ -295,6 +295,46 @@ if(CLANG AND WASM_LD)
   endif()
 endif()
 
+# Recover scalar parameter names from a separate linked DWARF compilation unit.
+if(CLANG AND WASM_LD)
+  set(parameters "${work}/clang-parameters")
+  run_checked("${CLANG}" --target=wasm32 -gdwarf-4 -O0 -ffreestanding -c
+    "${TESTS_DIR}/dwarf/clang-parameters-entry.c" -o "${parameters}-entry.o")
+  foreach(frontend_level IN ITEMS 0 1)
+    set(linked "${parameters}-O${frontend_level}")
+    run_checked("${CLANG}" --target=wasm32 -gdwarf-4 "-O${frontend_level}" -ffreestanding -c
+      "${TESTS_DIR}/dwarf/clang-parameters.c" -o "${linked}.o")
+    run_checked("${WASM_LD}" --no-entry --export=debug_entry -o "${linked}.wasm"
+      "${parameters}-entry.o" "${linked}.o")
+    run_checked("${TOOL}" -g -O0 --input-optimization=none --entry debug_entry
+      "${linked}.wasm" -o "${linked}.asm")
+    file(READ "${linked}.asm" assembly)
+    if(frontend_level EQUAL 0)
+      if(assembly MATCHES ";@var (value|scale|mask) ")
+        message(FATAL_ERROR "Clang's linear-memory frame parameters were exposed as native slots")
+      endif()
+      continue()
+    endif()
+    foreach(record IN ITEMS "value loc=BP+2 type=int" "scale loc=BP+3 type=float" "mask loc=BP+4 type=uint")
+      string(FIND "${assembly}" ";@var ${record}" found)
+      if(found EQUAL -1)
+        message(FATAL_ERROR "linked Clang DWARF is missing a scalar parameter: ${record}")
+      endif()
+    endforeach()
+    if(assembly MATCHES ";@var (sum|ratio) ")
+      message(FATAL_ERROR "a Wasm operand-stack variable was exposed as a native slot")
+    endif()
+    if(V32AS AND V32SIM AND V32SIM_BIOS AND PACKROM)
+      run_checked("${V32AS}" -g -o "${linked}.vbin" "${linked}.asm")
+      run_debug_simulator("${linked}" "watch GPU_DrawingPointY == 888\ncontinue\ninfo locals\nquit\n")
+      if(NOT output MATCHES "value = 37" OR NOT output MATCHES "scale = 1\\.5" OR
+          NOT output MATCHES "mask = 2147483648")
+        message(FATAL_ERROR "v32sim did not display the linked DWARF parameters:\n${output}")
+      endif()
+    endif()
+  endforeach()
+endif()
+
 # Names that collide under v32sim's case-insensitive lookup use unique indices.
 file(READ "${TESTS_DIR}/dwarf/accepted.wat" collision)
 string(REPLACE "$worker" "$Main" collision "${collision}")

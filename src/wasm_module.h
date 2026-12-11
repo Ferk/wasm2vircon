@@ -184,6 +184,11 @@ typedef struct WasmExpr {
 } WasmExpr;
 
 /* One Wasm function, including imports and its compiler-owned body tree. */
+typedef struct WasmDebugLocal {
+  char *name;
+  bool is_unsigned;
+} WasmDebugLocal;
+
 typedef struct WasmFunction {
   /* Stable Wasm function index, including imports. */
   size_t index;
@@ -200,8 +205,8 @@ typedef struct WasmFunction {
   size_t param_count;
   WasmValueType result;
   WasmValueType *locals;
-  /* Optional Wasm name-section identifiers, indexed like local.get. */
-  char **debug_local_names;
+  /* Optional debugger identifiers and types, indexed like local.get. */
+  WasmDebugLocal *debug_locals;
   size_t local_count;
   WasmExpr *body;
 } WasmFunction;
