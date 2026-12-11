@@ -9,6 +9,8 @@
 
 #include "diagnostics.h"
 
+struct WasmFunction;
+
 /* Node categories retained independently from their eventual assembly syntax. */
 typedef enum VirconIrNodeKind {
   VIRCON_IR_NODE_INSTRUCTION,
@@ -143,6 +145,9 @@ typedef struct VirconIrNode {
   const char *debug_file;
   uint32_t debug_line, debug_column;
   bool debug_function_entry, debug_function_end;
+  /* Borrowed metadata on the last prologue instruction. */
+  const struct WasmFunction *debug_frame;
+  bool debug_frame_locals;
   /* Nonzero only for the compiler prologue SETS that zeros BP-relative locals. */
   uint32_t frame_zero_words;
   /* Emitted on a Wasm function's stack reservation. */

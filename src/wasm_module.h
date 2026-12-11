@@ -200,6 +200,8 @@ typedef struct WasmFunction {
   size_t param_count;
   WasmValueType result;
   WasmValueType *locals;
+  /* Optional Wasm name-section identifiers, indexed like local.get. */
+  char **debug_local_names;
   size_t local_count;
   WasmExpr *body;
 } WasmFunction;

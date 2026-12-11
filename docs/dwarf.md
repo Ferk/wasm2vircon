@@ -61,8 +61,20 @@ stepping works when the first expression is folded into a later operation.
 
 Functions whose instructions or operands change, or whose different
 encodings cannot be verified, keep their function-entry anchors. Startup and
-shared runtime code have no source location. Variable inspection still
-requires DWARF variable and location records.
+shared runtime code have no source location.
+
+### Inspecting named Wasm locals
+
+`-g` exposes named, unmodified `i32` and `f32` parameters from the Wasm name
+section. When backend passes are disabled with `-O0`, it also exposes named
+scalar locals in their initialized frame slots. Assemble with `v32as -g`
+and keep the `.vbin.vars` sidecar beside the ROM. Break inside the function
+after its prologue and run `info locals` or `print NAME` in v32sim.
+
+These are function-scoped Wasm names and types. Source-language scopes, signed
+or pointer types, split i64 values and locals that change homes need richer
+location information. The compiler omits records whose locations it cannot
+describe.
 
 ### Source paths from another build
 

@@ -1728,6 +1728,37 @@ static bool usable_debug_name(const char *name) {
          strncmp(prefix, "__function_", sizeof("__function_") - 1) != 0;
 }
 
+/* Preserve only names that can be emitted unquoted in a V32DBG record. */
+static bool read_debug_local_names(BinaryenFunctionRef source, WasmFunction *function) {
+  size_t count = function->param_count + function->local_count;
+  for (size_t i = 0; i < count; ++i) {
+    if (!BinaryenFunctionHasLocalName(source, (BinaryenIndex)i))
+      continue;
+    const char *name = BinaryenFunctionGetLocalName(source, (BinaryenIndex)i);
+    if (!usable_debug_name(name))
+      continue;
+    if (function->debug_local_names == NULL) {
+      function->debug_local_names = calloc(count, sizeof(*function->debug_local_names));
+      if (function->debug_local_names == NULL)
+        return false;
+    }
+    function->debug_local_names[i] = copy_string(name);
+    if (function->debug_local_names[i] == NULL)
+      return false;
+  }
+  return true;
+}
+
+/* A loop fast path can keep an updated parameter in a register until exit. */
+static void discard_mutable_parameter_names(WasmFunction *function, const WasmExpr *expr) {
+  if (expr->kind == WASM_EXPR_LOCAL_SET && expr->index < function->param_count) {
+    free(function->debug_local_names[expr->index]);
+    function->debug_local_names[expr->index] = NULL;
+  }
+  for (size_t i = 0; i < expr->child_count; ++i)
+    discard_mutable_parameter_names(function, expr->children[i]);
+}
+
 static int compare_debug_names(const void *left, const void *right) {
   const WasmFunction *a = *(WasmFunction *const *)left;
   const WasmFunction *b = *(WasmFunction *const *)right;
@@ -2389,6 +2420,12 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
     out->body = convert_expression(BinaryenFunctionGetBody(function), diagnostics, &context, "body");
     if (out->body == NULL)
       goto fail;
+    if (emit_debug && !read_debug_local_names(function, out)) {
+      diagnostics_error(diagnostics, "out of memory retaining Wasm local names");
+      goto fail;
+    }
+    if (out->debug_local_names != NULL)
+      discard_mutable_parameter_names(out, out->body);
   }
   if (!read_data_segments(source, module, metadata.active_data_offsets_are_i32_const, diagnostics))
     goto fail;
@@ -2424,6 +2461,11 @@ void wasm_module_dispose(WasmModule *module) {
       free(f->import_name);
       free(f->params);
       free(f->locals);
+      if (f->debug_local_names != NULL) {
+        for (size_t i = 0; i < f->param_count + f->local_count; ++i)
+          free(f->debug_local_names[i]);
+        free(f->debug_local_names);
+      }
       free_expression(f->body);
     }
   if (module->exports != NULL)

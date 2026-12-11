@@ -67,6 +67,8 @@ The last flag wins. Debug emission defaults to off and is independent of
 optimization. Available DWARF line information provides function entry anchors
 and statement locations when instruction offsets can be verified.
 Use v32as \-g to generate the simulator's debug sidecar.
+Supported named Wasm parameters and unoptimized scalar locals also produce
+variable records for the simulator.
 These flags require translation mode.
 .TP
 .BI "\-\-debug-prefix-map " FROM=TO

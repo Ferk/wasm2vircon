@@ -6204,6 +6204,7 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   }
   if (!emit(&context, "  push BP") || !emit(&context, "  mov BP, SP"))
     goto done;
+  size_t bp_initialized = program->count - 1;
   size_t reservation = program->count;
   if (!emit(&context, "  isub SP, %zu", frame_slots))
     goto done;
@@ -6212,6 +6213,12 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   program->nodes[reservation].frame_outgoing_words = (uint32_t)outgoing_slots;
   if (!initialize_function_locals(&context, local_words))
     goto done;
+  if (context.emit_debug && function->debug_local_names != NULL) {
+    bool stable_locals = options->stable_debug_locals;
+    VirconIrNode *frame = &program->nodes[stable_locals ? program->count - 1 : bp_initialized];
+    frame->debug_frame = function;
+    frame->debug_frame_locals = stable_locals;
+  }
   for (size_t i = function->param_count; i < context.local_alignment_count; ++i)
     if (local_value_type(function, (uint32_t)i) == WASM_VALUE_F32)
       context.float_ranges[i] = exact_float_range(0);

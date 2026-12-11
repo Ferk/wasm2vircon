@@ -7,6 +7,7 @@
 #include "vircon_ir.h"
 typedef struct LoweringOptions {
   bool emit_debug;
+  bool stable_debug_locals;
   bool optimization_remarks;
   bool disable_loop_versioning;
   bool trim_frames;

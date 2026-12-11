@@ -7,6 +7,7 @@
  */
 
 #include "emitter.h"
+#include "wasm_module.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -121,7 +122,47 @@ static bool emit_node(FILE *file, const VirconIrNode *node) {
 typedef struct DebugEmission {
   const char *function;
   const VirconIrNode *location;
+  bool variable_scope;
 } DebugEmission;
+
+/* Parameter words grow above BP, while locals grow below it. An i64
+ * occupies two words even though it has no scalar debugger record. */
+static bool emit_debug_variables(FILE *file, const VirconIrNode *node, DebugEmission *debug) {
+  const WasmFunction *function = node->debug_frame;
+  size_t count = function->param_count + (node->debug_frame_locals ? function->local_count : 0);
+  int64_t parameter_offset = 2, local_offset = -1;
+  for (size_t i = 0; i < count; ++i) {
+    bool parameter = i < function->param_count;
+    WasmValueType type = parameter ? function->params[i] : function->locals[i - function->param_count];
+    int64_t offset = parameter ? parameter_offset : local_offset;
+    int64_t width = type == WASM_VALUE_I64 ? 2 : 1;
+    if (parameter)
+      parameter_offset += width;
+    else
+      local_offset -= width;
+    const char *name = function->debug_local_names[i];
+    if (name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32))
+      continue;
+    bool ambiguous = false;
+    for (size_t other = 0; other < count; ++other)
+      if (other != i && function->debug_local_names[other] != NULL &&
+          strcmp(name, function->debug_local_names[other]) == 0) {
+        ambiguous = true;
+        break;
+      }
+    if (ambiguous)
+      continue;
+    if (!debug->variable_scope) {
+      if (fputs(";@scope {\n", file) < 0)
+        return false;
+      debug->variable_scope = true;
+    }
+    if (fprintf(file, ";@var %s loc=BP%+" PRId64 " type=%s\n", name, offset,
+                type == WASM_VALUE_F32 ? "float" : "int") < 0)
+      return false;
+  }
+  return true;
+}
 
 static bool path_separator(char c) {
   return c == '/' || c == '\\';
@@ -180,7 +221,16 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
       return false;
     debug->function = node->name;
   }
+  if (debug->variable_scope && node->kind == VIRCON_IR_NODE_INSTRUCTION &&
+      node->opcode == VIRCON_IR_OPCODE_POP && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
+      node->operands[0].reg == VIRCON_IR_REGISTER_BP) {
+    if (fputs(";@scope }\n", file) < 0)
+      return false;
+    debug->variable_scope = false;
+  }
   if (!emit_node(file, node))
+    return false;
+  if (node->debug_frame != NULL && !emit_debug_variables(file, node, debug))
     return false;
   if (node->debug_function_end) {
     if (debug->function == NULL || fprintf(file, ";@fn %s\n;@src -\n", debug->function) < 0)

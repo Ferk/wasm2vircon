@@ -126,6 +126,8 @@ static bool inspect_ir(IrInspection *inspection, const VirconIrProgram *program,
     snapshot->nodes[i].debug_column = node->debug_column;
     snapshot->nodes[i].debug_function_entry = node->debug_function_entry;
     snapshot->nodes[i].debug_function_end = node->debug_function_end;
+    snapshot->nodes[i].debug_frame = node->debug_frame;
+    snapshot->nodes[i].debug_frame_locals = node->debug_frame_locals;
   }
   return true;
 }
@@ -665,6 +667,12 @@ int main(int argc, char **argv) {
   if (lowering_options.optimization_remarks)
     diagnostics_note(&diagnostics, "optimization: input profile=%s", input_optimization_name);
   lowering_options.disable_loop_versioning = !passes[PASS_LOOP_VERSIONING];
+  /* Until local homes are tracked through rewrites, publish local slots only
+   * with the backend passes disabled. Parameter homes are checked separately. */
+  lowering_options.stable_debug_locals = true;
+  for (size_t pass = 0; pass < PASS_COUNT; ++pass)
+    if (passes[pass])
+      lowering_options.stable_debug_locals = false;
   lowering_options.trim_frames = passes[PASS_FRAME_TRIMMING];
   if (verbose) {
     diagnostics_note(&diagnostics, "backend passes: -O%d with the following settings", optimization_level);
@@ -680,7 +688,7 @@ int main(int argc, char **argv) {
         ++mapped;
     if (mapped == 0)
       diagnostics_note(&diagnostics, "[debug-info] no usable DWARF locations for reachable functions; "
-                       "emitting function symbols only");
+                       "source line records are unavailable");
   }
   if (!inspect_ir(&inspection, &program, IR_LOWERING, &diagnostics))
     goto done;
