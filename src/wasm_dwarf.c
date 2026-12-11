@@ -724,7 +724,8 @@ void wasm_dwarf_dispose(WasmDwarfInfo *info) {
 /* The variable reader handles the DWARF32 v4 forms used by linked Wasm.
  * Other forms abandon that CU without affecting translation or line data. */
 enum {
-  DW_TAG_parameter = 0x05, DW_TAG_unit = 0x11, DW_TAG_base_type = 0x24, DW_TAG_function = 0x2e,
+  DW_TAG_parameter = 0x05, DW_TAG_lexical_block = 0x0b, DW_TAG_unit = 0x11,
+  DW_TAG_base_type = 0x24, DW_TAG_function = 0x2e, DW_TAG_variable = 0x34,
   DW_AT_location = 0x02, DW_AT_name = 0x03, DW_AT_size = 0x0b, DW_AT_low_pc = 0x11,
   DW_AT_high_pc = 0x12, DW_AT_start_scope = 0x2c, DW_AT_encoding = 0x3e, DW_AT_type = 0x49,
   DW_FORM_addr = 0x01, DW_FORM_data2 = 0x05, DW_FORM_data4 = 0x06, DW_FORM_data8 = 0x07,
@@ -740,14 +741,14 @@ typedef struct DwarfValue {
   WasmDwarfSection bytes;
 } DwarfValue;
 
-typedef struct DwarfParameterDie {
+typedef struct DwarfVariableDie {
   uint32_t tag, low, high, type, encoding, size;
   bool children, has_low, has_high, absolute_high, has_type;
   const char *name;
   WasmDwarfSection location;
   uint32_t loc_offset;
   bool has_loc_offset, has_start_scope;
-} DwarfParameterDie;
+} DwarfVariableDie;
 
 static const char *dwarf_section_string(WasmDwarfSection section, size_t offset) {
   if (offset >= section.size || memchr(section.bytes + offset, 0, section.size - offset) == NULL)
@@ -807,7 +808,7 @@ static bool read_die_value(Reader *data, uint32_t form, DwarfValue *value) {
   }
 }
 
-static bool read_parameter_die(Reader *data, Reader abbrev, WasmDwarfSection strings, DwarfParameterDie *die) {
+static bool read_variable_die(Reader *data, Reader abbrev, WasmDwarfSection strings, DwarfVariableDie *die) {
   uint32_t wanted, code, tag;
   uint8_t children;
   if (!read_uleb32(data, &wanted))
@@ -867,8 +868,8 @@ static bool read_parameter_die(Reader *data, Reader abbrev, WasmDwarfSection str
   return false;
 }
 
-static bool visit_parameter_location(WasmDwarfSection location, const WasmDwarfParameter *parameter, WasmCodeSpan range,
-                                     WasmDwarfParameterVisitor visit, void *context) {
+static bool visit_variable_location(WasmDwarfSection location, const WasmDwarfVariable *variable, WasmCodeSpan range,
+                                     WasmDwarfVariableVisitor visit, void *context) {
   Reader expr = {location.bytes, location.size, 0};
   uint8_t opcode, storage, end;
   uint32_t local;
@@ -876,7 +877,7 @@ static bool visit_parameter_location(WasmDwarfSection location, const WasmDwarfP
       !read_u8(&expr, &storage) || storage != 0 || !read_uleb32(&expr, &local) ||
       !read_u8(&expr, &end) || end != DW_OP_stack_value || expr.offset != expr.size)
     return true;
-  return visit(context, parameter, range, local);
+  return visit(context, variable, range, local);
 }
 
 /* Read one DWARF v4 list entry. Base selection records affect following
@@ -905,12 +906,15 @@ static bool read_location_range(Reader *list, WasmCodeSpan body, uint32_t *base,
   return true;
 }
 
-static bool visit_parameter_locations(WasmDwarfSection locations, const DwarfParameterDie *die,
-                                      uint32_t base, const WasmDwarfParameter *parameter,
-                                      WasmDwarfParameterVisitor visit, void *context) {
-  WasmCodeSpan body = parameter->body;
-  if (!die->has_loc_offset)
-    return visit_parameter_location(die->location, parameter, body, visit, context);
+static bool visit_variable_locations(WasmDwarfSection locations, const DwarfVariableDie *die,
+                                     uint32_t base, WasmDwarfVariable *variable,
+                                     WasmDwarfVariableVisitor visit, void *context) {
+  WasmCodeSpan body = variable->body;
+  WasmCodeSpan scope = variable->scope_count == 0 ? body : variable->scopes[variable->scope_count - 1].body;
+  if (!die->has_loc_offset) {
+    variable->visible_from = scope.start;
+    return visit_variable_location(die->location, variable, scope, visit, context);
+  }
   if (die->loc_offset >= locations.size)
     return true;
   Reader list = {locations.bytes, locations.size, die->loc_offset};
@@ -923,28 +927,48 @@ static bool visit_parameter_locations(WasmDwarfSection locations, const DwarfPar
       return true;
   } while (range.end != 0);
 
-  while (read_location_range(&list, body, &base, &range, &location) && range.end != 0)
-    if (range.start < range.end &&
-        !visit_parameter_location(location, parameter, range, visit, context))
+  /* LLVM can keep a location beyond its enclosing lexical block. */
+  while (read_location_range(&list, body, &base, &range, &location) && range.end != 0) {
+    WasmCodeSpan clipped = {range.start > scope.start ? range.start : scope.start,
+                            range.end < scope.end ? range.end : scope.end};
+    if (clipped.start >= clipped.end)
+      continue;
+    if (variable->visible_from == 0)
+      variable->visible_from = clipped.start;
+    if (!visit_variable_location(location, variable, clipped, visit, context))
       return false;
+  }
   return true;
 }
 
-static bool visit_parameter_unit(const WasmDwarfInfo *info, Reader unit, size_t unit_start,
-                                 Reader abbrev, WasmDwarfParameterVisitor visit, void *context) {
+static WasmCodeSpan die_code_span(const DwarfVariableDie *die) {
+  uint64_t end = die->absolute_high ? die->high : (uint64_t)die->low + die->high;
+  if (die->has_low && die->has_high && end > die->low && end <= UINT32_MAX)
+    return (WasmCodeSpan){die->low, (uint32_t)end};
+  return (WasmCodeSpan){0};
+}
+
+static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t unit_start,
+                                 Reader abbrev, WasmDwarfVariableVisitor visit, void *context) {
   size_t depth = 0, function_depth = SIZE_MAX;
   size_t first_die = unit.offset;
   uint32_t base = 0;
   WasmCodeSpan body = {0};
+  WasmDwarfScope *scopes = NULL;
+  size_t scope_count = 0, capacity = 0;
+  bool success = true;
   while (unit.offset < unit.size) {
     size_t die_offset = unit.offset;
-    DwarfParameterDie die = {0};
-    if (!read_parameter_die(&unit, abbrev, info->debug_str, &die))
+    DwarfVariableDie die = {0};
+    if (!read_variable_die(&unit, abbrev, info->debug_str, &die))
       break;
     if (die.tag == 0) {
       if (depth == 0)
         break;
-      if (--depth == function_depth)
+      --depth;
+      if (scope_count != 0 && depth == function_depth + scope_count)
+        --scope_count;
+      if (depth == function_depth)
         function_depth = SIZE_MAX;
       continue;
     }
@@ -953,36 +977,60 @@ static bool visit_parameter_unit(const WasmDwarfInfo *info, Reader unit, size_t 
         break;
       base = die.has_low ? die.low : 0;
     }
-    if (die.tag == DW_TAG_function && die.children && die.has_low && die.has_high && depth == 1) {
-      uint64_t end = die.absolute_high ? die.high : (uint64_t)die.low + die.high;
-      if (end > die.low && end <= UINT32_MAX) {
-        body = (WasmCodeSpan){die.low, (uint32_t)end};
+    if (die.tag == DW_TAG_function && die.children && depth == 1) {
+      body = die_code_span(&die);
+      if (body.end != 0)
         function_depth = depth;
+    }
+    bool in_scope = function_depth != SIZE_MAX && depth == function_depth + 1 + scope_count;
+    if (in_scope && die.tag == DW_TAG_lexical_block && die.children) {
+      WasmCodeSpan span = die_code_span(&die);
+      WasmCodeSpan parent = scope_count == 0 ? body : scopes[scope_count - 1].body;
+      if (span.end != 0 && span.start >= parent.start && span.end <= parent.end) {
+        if (scope_count == capacity) {
+          size_t next = capacity == 0 ? 8 : capacity * 2;
+          WasmDwarfScope *grown = next > capacity && next <= SIZE_MAX / sizeof(*grown)
+                                     ? realloc(scopes, next * sizeof(*grown)) : NULL;
+          if (grown == NULL) {
+            success = false;
+            break;
+          }
+          scopes = grown;
+          capacity = next;
+        }
+        scopes[scope_count++] = (WasmDwarfScope){span, die_offset};
       }
     }
-    if (die.tag == DW_TAG_parameter && function_depth != SIZE_MAX && depth == function_depth + 1 &&
+    bool is_parameter = die.tag == DW_TAG_parameter && scope_count == 0;
+    if (in_scope && (is_parameter || die.tag == DW_TAG_variable) &&
         die.name != NULL && die.has_type && !die.has_start_scope &&
         die.type >= first_die - unit_start && die.type < unit.size - unit_start) {
       Reader type = {unit.bytes, unit.size, unit_start + die.type};
-      DwarfParameterDie scalar = {0};
-      if (read_parameter_die(&type, abbrev, info->debug_str, &scalar) &&
+      DwarfVariableDie scalar = {0};
+      if (read_variable_die(&type, abbrev, info->debug_str, &scalar) &&
           scalar.tag == DW_TAG_base_type && scalar.size == 4 &&
           (scalar.encoding == DW_ATE_signed || scalar.encoding == DW_ATE_unsigned ||
            scalar.encoding == DW_ATE_float)) {
         WasmDwarfScalarKind kind = scalar.encoding == DW_ATE_float ? WASM_DWARF_FLOAT :
                                    scalar.encoding == DW_ATE_unsigned ? WASM_DWARF_UNSIGNED : WASM_DWARF_SIGNED;
-        WasmDwarfParameter parameter = {body, die_offset, die.name, kind};
-        if (!visit_parameter_locations(info->debug_loc, &die, base, &parameter, visit, context))
-          return false;
+        WasmDwarfVariable variable = {
+            .body = body, .die_offset = die_offset, .name = die.name, .kind = kind,
+            .is_parameter = is_parameter, .scopes = scopes, .scope_count = scope_count,
+        };
+        if (!visit_variable_locations(info->debug_loc, &die, base, &variable, visit, context)) {
+          success = false;
+          break;
+        }
       }
     }
     if (die.children)
       ++depth;
   }
-  return true;
+  free(scopes);
+  return success;
 }
 
-bool wasm_dwarf_visit_parameters(const WasmDwarfInfo *info, WasmDwarfParameterVisitor visit, void *context) {
+bool wasm_dwarf_visit_variables(const WasmDwarfInfo *info, WasmDwarfVariableVisitor visit, void *context) {
   Reader units = {info->debug_info.bytes, info->debug_info.size, 0};
   while (units.offset < units.size) {
     size_t start = units.offset;
@@ -997,7 +1045,7 @@ bool wasm_dwarf_visit_parameters(const WasmDwarfInfo *info, WasmDwarfParameterVi
         !read_u8(&unit, &address_size) || address_size != 4 || abbrev_offset >= info->debug_abbrev.size)
       continue;
     Reader abbrev = {info->debug_abbrev.bytes, info->debug_abbrev.size, abbrev_offset};
-    if (!visit_parameter_unit(info, unit, start, abbrev, visit, context))
+    if (!visit_variable_unit(info, unit, start, abbrev, visit, context))
       return false;
   }
   return true;

@@ -193,9 +193,16 @@ typedef struct WasmDebugLocal {
   bool is_unsigned;
 } WasmDebugLocal;
 
+/* Lexical scope IDs are one-based. Zero is the function scope. */
+typedef struct WasmDebugScope {
+  size_t die_offset, parent, depth;
+  uint32_t start, end;
+} WasmDebugScope;
+
 /* Ranges belong to a source variable, which may occupy several Wasm slots. */
 typedef struct WasmDebugVariable {
-  size_t die_offset;
+  size_t die_offset, scope;
+  uint32_t visible_from;
   char *name;
   WasmValueType type;
   bool is_unsigned;
@@ -224,6 +231,8 @@ typedef struct WasmFunction {
   WasmDebugLocal *debug_locals;
   WasmDebugVariable *debug_variables;
   size_t debug_variable_count;
+  WasmDebugScope *debug_scopes;
+  size_t debug_scope_count;
   size_t local_count;
   WasmExpr *body;
 } WasmFunction;

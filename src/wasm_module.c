@@ -1756,11 +1756,11 @@ static bool read_debug_local_names(BinaryenFunctionRef source, WasmFunction *fun
   return true;
 }
 
-typedef struct DwarfParameterContext {
+typedef struct DwarfVariableContext {
   const WasmDwarfInfo *dwarf;
   WasmModule *module;
   bool ranged_debug;
-} DwarfParameterContext;
+} DwarfVariableContext;
 
 static bool has_debug_address(const WasmExpr *expr, WasmCodeSpan range) {
   if (expr->debug_wasm_address >= range.start && expr->debug_wasm_address < range.end)
@@ -1771,13 +1771,38 @@ static bool has_debug_address(const WasmExpr *expr, WasmCodeSpan range) {
   return false;
 }
 
+static bool retain_debug_scope(WasmFunction *function, const WasmDwarfVariable *source, size_t *scope) {
+  *scope = 0;
+  for (size_t depth = 0; depth < source->scope_count; ++depth) {
+    const WasmDwarfScope *block = &source->scopes[depth];
+    size_t index = 0;
+    while (index < function->debug_scope_count && function->debug_scopes[index].die_offset != block->die_offset)
+      ++index;
+    if (index == function->debug_scope_count) {
+      if (index == SIZE_MAX / sizeof(*function->debug_scopes))
+        return false;
+      WasmDebugScope *scopes = realloc(function->debug_scopes, (index + 1) * sizeof(*scopes));
+      if (scopes == NULL)
+        return false;
+      function->debug_scopes = scopes;
+      scopes[index] = (WasmDebugScope){block->die_offset, *scope, depth + 1, block->body.start, block->body.end};
+      ++function->debug_scope_count;
+    }
+    *scope = index + 1;
+  }
+  return true;
+}
+
 /* Location-list entries arrive together, in address order, for each DIE. */
-static bool append_debug_range(WasmFunction *function, const WasmDwarfParameter *parameter,
+static bool append_debug_range(WasmFunction *function, const WasmDwarfVariable *source,
                                WasmValueType type, WasmCodeSpan range, uint32_t local) {
   size_t count = function->debug_variable_count;
   WasmDebugVariable *variable = count == 0 ? NULL : &function->debug_variables[count - 1];
-  if (variable == NULL || variable->die_offset != parameter->die_offset) {
+  if (variable == NULL || variable->die_offset != source->die_offset) {
     if (count == SIZE_MAX / sizeof(*variable))
+      return false;
+    size_t scope;
+    if (!retain_debug_scope(function, source, &scope))
       return false;
     WasmDebugVariable *variables = realloc(function->debug_variables, (count + 1) * sizeof(*variables));
     if (variables == NULL)
@@ -1785,10 +1810,12 @@ static bool append_debug_range(WasmFunction *function, const WasmDwarfParameter 
     function->debug_variables = variables;
     variable = &variables[count];
     *variable = (WasmDebugVariable){
-        .die_offset = parameter->die_offset,
-        .name = copy_string(parameter->name),
+        .die_offset = source->die_offset,
+        .scope = scope,
+        .visible_from = source->visible_from,
+        .name = copy_string(source->name),
         .type = type,
-        .is_unsigned = parameter->kind == WASM_DWARF_UNSIGNED,
+        .is_unsigned = source->kind == WASM_DWARF_UNSIGNED,
     };
     ++function->debug_variable_count;
     if (variable->name == NULL)
@@ -1805,11 +1832,11 @@ static bool append_debug_range(WasmFunction *function, const WasmDwarfParameter 
 }
 
 /* Require an exact original body and a matching type for every native home. */
-static bool bind_dwarf_parameter(void *opaque, const WasmDwarfParameter *parameter, WasmCodeSpan range, uint32_t local) {
-  DwarfParameterContext *context = opaque;
-  WasmCodeSpan body = parameter->body;
-  bool full = range.start == body.start && range.end == body.end;
-  if (!usable_debug_name(parameter->name) || (!full && !context->ranged_debug))
+static bool bind_dwarf_variable(void *opaque, const WasmDwarfVariable *source, WasmCodeSpan range, uint32_t local) {
+  DwarfVariableContext *context = opaque;
+  WasmCodeSpan body = source->body;
+  bool fixed_parameter = source->is_parameter && range.start == body.start && range.end == body.end;
+  if (!usable_debug_name(source->name) || (!fixed_parameter && !context->ranged_debug))
     return true;
   for (size_t i = 0; i < context->dwarf->function_count; ++i) {
     const WasmDwarfFunctionLocation *location = &context->dwarf->functions[i];
@@ -1822,14 +1849,14 @@ static bool bind_dwarf_parameter(void *opaque, const WasmDwarfParameter *paramet
       return true;
     bool incoming = local < function->param_count;
     WasmValueType type = incoming ? function->params[local] : function->locals[local - function->param_count];
-    WasmValueType expected = parameter->kind == WASM_DWARF_FLOAT ? WASM_VALUE_F32 : WASM_VALUE_I32;
+    WasmValueType expected = source->kind == WASM_DWARF_FLOAT ? WASM_VALUE_F32 : WASM_VALUE_I32;
     if (type != expected)
       return true;
     WasmFunction *out = &context->module->functions[function->index];
-    if (full && incoming)
-      return set_debug_local(out, local, parameter->name, parameter->kind == WASM_DWARF_UNSIGNED);
+    if (fixed_parameter && incoming)
+      return set_debug_local(out, local, source->name, source->kind == WASM_DWARF_UNSIGNED);
     if (context->ranged_debug && has_debug_address(function->body, range))
-      return append_debug_range(out, parameter, type, range, local);
+      return append_debug_range(out, source, type, range, local);
     return true;
   }
   return true;
@@ -2514,9 +2541,9 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
   }
   if (!map_expression_locations(source, (const unsigned char *)contents, &dwarf, &tags, diagnostics))
     goto fail;
-  DwarfParameterContext parameters = {&dwarf, module, ranged_debug};
-  if (contents != NULL && !normalized_input && !wasm_dwarf_visit_parameters(&dwarf, bind_dwarf_parameter, &parameters)) {
-    diagnostics_error(diagnostics, "out of memory retaining DWARF parameters");
+  DwarfVariableContext variables = {&dwarf, module, ranged_debug};
+  if (contents != NULL && !normalized_input && !wasm_dwarf_visit_variables(&dwarf, bind_dwarf_variable, &variables)) {
+    diagnostics_error(diagnostics, "out of memory retaining DWARF variables");
     goto fail;
   }
   for (index = 0; index < module->function_count; ++index) {
@@ -2565,6 +2592,7 @@ void wasm_module_dispose(WasmModule *module) {
         free(f->debug_variables[i].ranges);
       }
       free(f->debug_variables);
+      free(f->debug_scopes);
       free_expression(f->body);
     }
   if (module->exports != NULL)

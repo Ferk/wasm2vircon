@@ -125,33 +125,47 @@ typedef struct DebugEmission {
   bool variable_scope;
   const WasmFunction *ranged_frame;
   uint32_t previous_wasm_address;
+  size_t lexical_scope;
 } DebugEmission;
 
-static uint32_t variable_local_at(const WasmDebugVariable *variable, uint32_t address) {
+enum { DEBUG_HIDDEN = -2, DEBUG_UNAVAILABLE = -1 };
+
+static int64_t variable_local_at(const WasmDebugVariable *variable, uint32_t address) {
+  if (address < variable->visible_from)
+    return DEBUG_HIDDEN;
   for (size_t i = 0; i < variable->range_count && variable->ranges[i].start <= address; ++i)
     if (address < variable->ranges[i].end)
       return variable->ranges[i].local;
-  return UINT32_MAX;
+  return DEBUG_UNAVAILABLE;
 }
 
-static size_t count_source_variables(const WasmFunction *function, const char *name) {
+static size_t count_scope_variables(const WasmFunction *function, size_t scope, const char *name) {
   size_t count = 0;
-  for (size_t i = 0; i < function->debug_variable_count; ++i)
-    count += strcmp(function->debug_variables[i].name, name) == 0;
+  for (size_t i = 0; i < function->debug_variable_count; ++i) {
+    const WasmDebugVariable *variable = &function->debug_variables[i];
+    count += variable->scope == scope && strcmp(variable->name, name) == 0;
+  }
   return count;
 }
 
+static bool open_frame_scope(FILE *file, DebugEmission *debug) {
+  if (debug->variable_scope)
+    return true;
+  if (fputs(";@scope {\n", file) < 0)
+    return false;
+  debug->variable_scope = true;
+  return true;
+}
+
 static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction *function,
-                            const char *name, WasmValueType type, bool is_unsigned, uint32_t local) {
-  if (!debug->variable_scope) {
-    if (fputs(";@scope {\n", file) < 0)
-      return false;
-    debug->variable_scope = true;
-  }
+                            const char *name, WasmValueType type, bool is_unsigned, int64_t local) {
+  if (!open_frame_scope(file, debug))
+    return false;
   const char *type_name = type == WASM_VALUE_F32 ? "float" : is_unsigned ? "uint" : "int";
-  if (local == UINT32_MAX)
+  if (local == DEBUG_UNAVAILABLE)
     return fprintf(file, ";@var %s loc=- type=%s optimized-out\n", name, type_name) >= 0;
-  return fprintf(file, ";@var %s loc=BP%+d type=%s\n", name, vircon_frame_slot(function, local), type_name) >= 0;
+  return fprintf(file, ";@var %s loc=BP%+d type=%s\n", name,
+                 vircon_frame_slot(function, (uint32_t)local), type_name) >= 0;
 }
 
 static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFunction *function, bool include_locals) {
@@ -162,7 +176,7 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
     const WasmDebugLocal *local = &function->debug_locals[i];
     WasmValueType type = i < function->param_count ? function->params[i] : function->locals[i - function->param_count];
     if (local->name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32) ||
-        count_source_variables(function, local->name) == 1)
+        count_scope_variables(function, 0, local->name) == 1)
       continue;
     bool ambiguous = false;
     for (size_t other = 0; other < count; ++other)
@@ -177,15 +191,99 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
   return true;
 }
 
-static bool emit_ranged_variables(FILE *file, DebugEmission *debug, uint32_t address) {
+static size_t lexical_scope_at(const WasmFunction *function, uint32_t address) {
+  size_t scope = 0;
+  for (;;) {
+    size_t child = 0;
+    for (size_t i = 0; i < function->debug_scope_count; ++i) {
+      const WasmDebugScope *block = &function->debug_scopes[i];
+      if (block->parent == scope && address >= block->start && address < block->end) {
+        if (child != 0)
+          return scope; /* DWARF gives no unique child when siblings overlap. */
+        child = i + 1;
+      }
+    }
+    if (child == 0)
+      return scope;
+    scope = child;
+  }
+}
+
+static size_t scope_depth(const WasmFunction *function, size_t scope) {
+  return scope == 0 ? 0 : function->debug_scopes[scope - 1].depth;
+}
+
+static size_t scope_parent(const WasmFunction *function, size_t scope) {
+  return function->debug_scopes[scope - 1].parent;
+}
+
+static size_t common_scope(const WasmFunction *function, size_t left, size_t right) {
+  while (left != right) {
+    if (scope_depth(function, left) >= scope_depth(function, right))
+      left = scope_parent(function, left);
+    else
+      right = scope_parent(function, right);
+  }
+  return left;
+}
+
+static bool emit_scope_variables(FILE *file, DebugEmission *debug, size_t scope, uint32_t address) {
   const WasmFunction *function = debug->ranged_frame;
   for (size_t i = 0; i < function->debug_variable_count; ++i) {
     const WasmDebugVariable *variable = &function->debug_variables[i];
-    uint32_t local = variable_local_at(variable, address);
-    if (local != variable_local_at(variable, debug->previous_wasm_address) &&
-        count_source_variables(function, variable->name) == 1 &&
+    int64_t local = variable_local_at(variable, address);
+    if (variable->scope == scope && local != DEBUG_HIDDEN &&
+        count_scope_variables(function, scope, variable->name) == 1 &&
         !emit_debug_home(file, debug, function, variable->name, variable->type, variable->is_unsigned, local))
       return false;
+  }
+  return true;
+}
+
+static bool close_lexical_scopes(FILE *file, DebugEmission *debug, size_t keep) {
+  while (debug->lexical_scope != keep) {
+    if (fputs(";@scope }\n", file) < 0)
+      return false;
+    debug->lexical_scope = scope_parent(debug->ranged_frame, debug->lexical_scope);
+  }
+  return true;
+}
+
+/* Source scopes can be fragmented in native instruction order. Keep the
+ * common enclosing scopes, reopening from the first whose variables change
+ * so that a new record always lands in its own lexical scope. */
+static bool emit_ranged_variables(FILE *file, DebugEmission *debug, uint32_t address) {
+  const WasmFunction *function = debug->ranged_frame;
+  size_t next = lexical_scope_at(function, address);
+  size_t keep = common_scope(function, debug->lexical_scope, next);
+  bool refresh_frame = false;
+  for (size_t i = 0; i < function->debug_variable_count; ++i) {
+    const WasmDebugVariable *variable = &function->debug_variables[i];
+    if (common_scope(function, variable->scope, keep) != variable->scope ||
+        variable_local_at(variable, address) == variable_local_at(variable, debug->previous_wasm_address))
+      continue;
+    if (variable->scope == 0)
+      refresh_frame = true;
+    else
+      keep = scope_parent(function, variable->scope);
+  }
+  if (!close_lexical_scopes(file, debug, refresh_frame ? 0 : keep))
+    return false;
+  if (refresh_frame) {
+    if (debug->variable_scope && fputs(";@scope }\n", file) < 0)
+      return false;
+    debug->variable_scope = false;
+    if (!emit_debug_variables(file, debug, function, true) || !emit_scope_variables(file, debug, 0, address))
+      return false;
+  }
+  while (debug->lexical_scope != next) {
+    size_t child = next;
+    while (scope_parent(function, child) != debug->lexical_scope)
+      child = scope_parent(function, child);
+    if (!open_frame_scope(file, debug) || fputs(";@scope {\n", file) < 0 ||
+        !emit_scope_variables(file, debug, child, address))
+      return false;
+    debug->lexical_scope = child;
   }
   debug->previous_wasm_address = address;
   return true;
@@ -251,7 +349,7 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
   if (node->kind == VIRCON_IR_NODE_INSTRUCTION &&
       node->opcode == VIRCON_IR_OPCODE_POP && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
       node->operands[0].reg == VIRCON_IR_REGISTER_BP) {
-    if (debug->variable_scope && fputs(";@scope }\n", file) < 0)
+    if (!close_lexical_scopes(file, debug, 0) || (debug->variable_scope && fputs(";@scope }\n", file) < 0))
       return false;
     debug->variable_scope = false;
     debug->ranged_frame = NULL;

@@ -69,17 +69,27 @@ typedef enum WasmDwarfScalarKind {
   WASM_DWARF_SIGNED, WASM_DWARF_UNSIGNED, WASM_DWARF_FLOAT
 } WasmDwarfScalarKind;
 
-typedef struct WasmDwarfParameter {
+typedef struct WasmDwarfScope {
+  WasmCodeSpan body;
+  size_t die_offset;
+} WasmDwarfScope;
+
+typedef struct WasmDwarfVariable {
   WasmCodeSpan body;
   size_t die_offset;
   const char *name;
   WasmDwarfScalarKind kind;
-} WasmDwarfParameter;
+  bool is_parameter;
+  /* The enclosing lexical blocks, from outermost to innermost. */
+  const WasmDwarfScope *scopes;
+  size_t scope_count;
+  uint32_t visible_from;
+} WasmDwarfVariable;
 
-typedef bool (*WasmDwarfParameterVisitor)(void *context, const WasmDwarfParameter *parameter,
-                                         WasmCodeSpan range, uint32_t local);
-/* Visits the ranges with direct Wasm-local locations for scalar parameters. */
-bool wasm_dwarf_visit_parameters(const WasmDwarfInfo *info, WasmDwarfParameterVisitor visit, void *context);
+typedef bool (*WasmDwarfVariableVisitor)(void *context, const WasmDwarfVariable *variable,
+                                       WasmCodeSpan range, uint32_t local);
+/* Visits scalar variables whose locations directly name Wasm locals. */
+bool wasm_dwarf_visit_variables(const WasmDwarfInfo *info, WasmDwarfVariableVisitor visit, void *context);
 
 /* Builds a byte-for-byte core/custom module view with DWARF sections omitted. */
 bool wasm_dwarf_prepare_input(const char *contents, size_t size, char **filtered, size_t *filtered_size,
