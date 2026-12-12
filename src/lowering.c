@@ -1291,6 +1291,7 @@ typedef struct LoopScan {
   const WasmExpr *conditional_backedge;
   const WasmExpr *scaled_index_update;
   const WasmExpr *top_tested_body;
+  const WasmExpr *tail_countdown_pointer_update;
   bool register_promotion_safe;
   uint32_t counter_local;
   LoopTripKind trip_kind;
@@ -1298,16 +1299,17 @@ typedef struct LoopScan {
   uint32_t bound_value;
 } LoopScan;
 
-/* Recognizes local.get plus one signed constant. This exact shape is used by
- * promoted canonical loop-local assignments, including countdown by -1. */
+/* Recognizes adding or subtracting a constant from a local. The delta uses
+ * the same wrapping i32 arithmetic as the original assignment. */
 static bool syntactic_local_delta(const WasmExpr *expression, uint32_t local, int32_t *delta) {
   const WasmExpr *left, *right;
-  if (expression->kind != WASM_EXPR_BINARY || expression->binary_op != WASM_BINARY_ADD ||
+  if (expression->kind != WASM_EXPR_BINARY ||
+      (expression->binary_op != WASM_BINARY_ADD && expression->binary_op != WASM_BINARY_SUB) ||
       expression->child_count != 2)
     return false;
   left = expression->children[0];
   right = expression->children[1];
-  if (left->kind == WASM_EXPR_I32_CONST) {
+  if (expression->binary_op == WASM_BINARY_ADD && left->kind == WASM_EXPR_I32_CONST) {
     const WasmExpr *swap = left;
     left = right;
     right = swap;
@@ -1316,6 +1318,8 @@ static bool syntactic_local_delta(const WasmExpr *expression, uint32_t local, in
       right->kind != WASM_EXPR_I32_CONST)
     return false;
   *delta = right->i32_value;
+  if (expression->binary_op == WASM_BINARY_SUB && *delta != INT32_MIN)
+    *delta = -*delta;
   return true;
 }
 
@@ -1445,6 +1449,7 @@ static bool parse_loop_bound(const Context *context, const WasmExpr *expression,
  * forward index compared with a stable limit, or a positive counter reduced
  * by one until zero. */
 static bool parse_counted_backedge(const LoopScan *scan, const WasmExpr *branch,
+                                  bool allow_subtract,
                                    uint32_t *counter_local, LoopTripKind *trip_kind,
                                    LoopBoundKind *bound_kind, uint32_t *bound_value) {
   const WasmExpr *condition, *increment, *left, *right;
@@ -1454,19 +1459,10 @@ static bool parse_counted_backedge(const LoopScan *scan, const WasmExpr *branch,
     return false;
   condition = branch->children[branch->child_count - 1];
   if (condition->kind == WASM_EXPR_LOCAL_SET && condition->is_tee && condition->child_count == 1) {
+    int32_t delta;
     increment = condition->children[0];
-    if (increment->kind != WASM_EXPR_BINARY || increment->binary_op != WASM_BINARY_ADD ||
-        increment->child_count != 2)
-      return false;
-    left = increment->children[0];
-    right = increment->children[1];
-    if (left->kind == WASM_EXPR_I32_CONST) {
-      const WasmExpr *swap = left;
-      left = right;
-      right = swap;
-    }
-    if (left->kind != WASM_EXPR_LOCAL_GET || left->index != condition->index ||
-        right->kind != WASM_EXPR_I32_CONST || right->i32_value != -1)
+    if (!syntactic_local_delta(increment, condition->index, &delta) || delta != -1 ||
+        (!allow_subtract && increment->binary_op != WASM_BINARY_ADD))
       return false;
     *counter_local = condition->index;
     *trip_kind = LOOP_TRIP_COUNTDOWN;
@@ -1551,7 +1547,9 @@ static void parse_trailing_counted_backedge(LoopScan *scan, const WasmExpr *body
   const WasmExpr *branch = body;
   while (branch->kind == WASM_EXPR_BLOCK && branch->child_count != 0)
     branch = branch->children[branch->child_count - 1];
-  if (parse_counted_backedge(scan, branch, &scan->counter_local, &scan->trip_kind,
+  bool direct_tail = body->kind == WASM_EXPR_BLOCK && body->child_count >= 2 &&
+                     branch == body->children[body->child_count - 1];
+  if (parse_counted_backedge(scan, branch, direct_tail, &scan->counter_local, &scan->trip_kind,
                               &scan->bound_kind, &scan->bound_value)) {
     scan->has_backedge = true;
     scan->conditional_backedge = branch;
@@ -1559,19 +1557,26 @@ static void parse_trailing_counted_backedge(LoopScan *scan, const WasmExpr *body
       const WasmExpr *condition = branch->children[branch->child_count - 1];
       scan->scaled_index_update = condition->children[0]->kind == WASM_EXPR_LOCAL_SET
                                       ? condition->children[0] : condition->children[1];
+    } else if (branch->children[branch->child_count - 1]->children[0]->binary_op == WASM_BINARY_SUB) {
+      /* LLVM's tail countdown advances the pointer immediately before the
+       * latch. The envelope covers the old pointer on the last iteration. */
+      scan->tail_countdown_pointer_update = body->children[body->child_count - 2];
     }
   }
 }
 
-/* For a newly recognized top-tested loop, a striding pointer must advance
- * after its accesses, immediately before the counter increment and latch. */
-static bool top_pointer_update_is_last(const LoopScan *scan, uint32_t local) {
+/* For top-tested and subtract-and-branch loops, require the pointer update
+ * immediately before the latch, after the iteration's memory accesses. */
+static bool pointer_update_is_last(const LoopScan *scan, uint32_t local) {
   const WasmExpr *body = scan->top_tested_body;
-  if (body == NULL)
+  const WasmExpr *update = scan->tail_countdown_pointer_update;
+  if (body == NULL && update == NULL)
     return true;
-  if (body->child_count < 3)
-    return false;
-  const WasmExpr *update = body->children[body->child_count - 3];
+  if (body != NULL) {
+    if (body->child_count < 3)
+      return false;
+    update = body->children[body->child_count - 3];
+  }
   return update->kind == WASM_EXPR_LOCAL_SET && !update->is_tee && update->index == local;
 }
 
@@ -1956,7 +1961,8 @@ static void scan_versionable_loop(LoopScan *scan, const WasmExpr *expression) {
     LoopBoundKind bound_kind;
     uint32_t bound_value;
     if ((scan->has_backedge && scan->conditional_backedge != expression) ||
-        !parse_counted_backedge(scan, expression, &counter, &trip_kind, &bound_kind, &bound_value)) {
+        !parse_counted_backedge(scan, expression, scan->tail_countdown_pointer_update != NULL,
+                                &counter, &trip_kind, &bound_kind, &bound_value)) {
       scan->rejected = true;
       return;
     }
@@ -2214,13 +2220,13 @@ static LoopFastPath analyze_loop_fast_path(const Context *context, const WasmExp
         local_value_type(context->function, group->base_local) != WASM_VALUE_I32 ||
         local_value_type(context->function, scan.counter_local) != WASM_VALUE_I32 ||
         group->maximum_end > context->memory_bytes ||
-        !top_pointer_update_is_last(&scan, group->base_local))
+        !pointer_update_is_last(&scan, group->base_local))
       continue;
     if (best == SIZE_MAX || group->access_count > scan.groups[best].access_count)
       best = index;
   }
   if (scan.invariant_group.valid && !scan.has_store && scan.invariant_group.access_count >= 2 &&
-      top_pointer_update_is_last(&scan, scan.invariant_group.induction_local) &&
+      pointer_update_is_last(&scan, scan.invariant_group.induction_local) &&
       scan.invariant_group.all_word_aligned &&
       scan.invariant_group.induction_local < scan.local_count &&
       scan.invariant_group.induction_local != scan.counter_local &&
