@@ -654,12 +654,12 @@ int main(int argc, char **argv) {
                      validate_only ? "validating" : "translating", input_path, entry_name, input_optimization_name);
   if (stats_format != STATS_NONE)
     stats.times_ms[0] = cpu_time_ms();
-  /* The two register-promotion passes each track their own homes. Combining
-   * them or rewriting the resulting assignments needs further tracking. */
-  lowering_options.stable_debug_locals = !(passes[PASS_SCALAR_ALLOCATION] && passes[PASS_LOOP_VERSIONING]);
+  /* The promotion passes track their homes. Passes that discard or replace
+   * local assignments still need to propagate the same metadata. */
+  lowering_options.stable_debug_locals = true;
   for (size_t pass = 0; pass < PASS_COUNT; ++pass)
     if (passes[pass] && pass != PASS_SCALAR_ALLOCATION && pass != PASS_LOOP_VERSIONING &&
-        pass != PASS_CALL_CLOBBERS && pass != PASS_SPILL_COMPACTION)
+        pass != PASS_CALL_CLOBBERS && pass != PASS_SPILL_COMPACTION && pass != PASS_MEMORY_FORWARDING)
       lowering_options.stable_debug_locals = false;
   if (!wasm_module_load(input_path, entry_name, input_optimization, lowering_options.emit_debug,
                         lowering_options.stable_debug_locals, &module, &diagnostics)) {

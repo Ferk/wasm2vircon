@@ -95,14 +95,15 @@ Use `-g -O0 -fscalar-allocation --input-optimization=none` to inspect Wasm
 and DWARF locals with the scalar allocator enabled. The debugger shows a
 register while the allocated value is live, `<optimized out>` when its
 register can be reused, and a BP-relative location for locals that stay in
-the frame. Call-clobber analysis and spill compaction can be enabled in this
-mode. Other optimization passes still need location tracking.
+the frame. Call-clobber analysis, spill compaction, and linear-memory
+forwarding can be enabled in this mode.
 
 With `-g -O0 -floop-versioning`, the debugger follows loop counters and
 Wasm byte pointers in the dedicated registers of the fast loop. It shows
 their frame slots in the checked copy and after the loop writes back the
-values. Use scalar allocation and loop versioning separately for these
-debugger records.
+values. When both passes are enabled, the debugger uses the scalar
+allocator's locations outside the fast loop. The other optimization passes
+still need location tracking.
 
 Named `i64` values and direct DWARF 64-bit integer locations are shown as
 two unsigned words, `lo` and `hi`, when both words are adjacent in the

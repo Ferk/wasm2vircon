@@ -129,6 +129,8 @@ typedef struct DebugEmission {
   size_t lexical_scope;
   VirconIrDebugHome homes[VIRCON_IR_FRAME_SLOT_LIMIT];
   size_t home_count;
+  VirconIrDebugHome loop_homes[VIRCON_IR_LOOP_HOME_LIMIT];
+  size_t loop_home_count;
 } DebugEmission;
 
 enum { DEBUG_HIDDEN = -2, DEBUG_UNAVAILABLE = -1 };
@@ -168,24 +170,35 @@ static const VirconIrDebugHome *debug_home_for_slot(const VirconIrDebugHome *hom
 }
 
 static bool apply_debug_homes(DebugEmission *debug, const VirconIrNode *node) {
+  if (node->debug_home_count == 0)
+    return true;
+  if (node->kind == VIRCON_IR_NODE_LABEL) {
+    /* A loop's dedicated homes shadow the allocator's current homes only
+     * in the fast copy. The checked label removes the whole override. */
+    if (node->debug_home_count > VIRCON_IR_LOOP_HOME_LIMIT)
+      return false;
+    debug->loop_home_count = node->debug_homes[0].reg == VIRCON_IR_DEBUG_FRAME_SLOT ? 0 : node->debug_home_count;
+    memcpy(debug->loop_homes, node->debug_homes, debug->loop_home_count * sizeof(*debug->loop_homes));
+    return true;
+  }
   for (size_t i = 0; i < node->debug_home_count; ++i) {
     VirconIrDebugHome home = node->debug_homes[i];
     size_t index = 0;
     while (index < debug->home_count && debug->homes[index].slot != home.slot)
       ++index;
-    if (home.reg == VIRCON_IR_DEBUG_FRAME_SLOT) {
-      if (index < debug->home_count)
-        debug->homes[index] = debug->homes[--debug->home_count];
-    } else {
-      if (index == debug->home_count) {
-        if (index == VIRCON_IR_FRAME_SLOT_LIMIT)
-          return false;
-        ++debug->home_count;
-      }
-      debug->homes[index] = home;
+    if (index == debug->home_count) {
+      if (index == VIRCON_IR_FRAME_SLOT_LIMIT)
+        return false;
+      ++debug->home_count;
     }
+    debug->homes[index] = home;
   }
   return true;
+}
+
+static const VirconIrDebugHome *active_debug_home(const DebugEmission *debug, int slot) {
+  const VirconIrDebugHome *loop = debug_home_for_slot(debug->loop_homes, debug->loop_home_count, slot);
+  return loop != NULL ? loop : debug_home_for_slot(debug->homes, debug->home_count, slot);
 }
 
 static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction *function,
@@ -194,13 +207,13 @@ static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction
     return false;
   bool available = local != DEBUG_UNAVAILABLE;
   int slot = available ? vircon_frame_slot(function, (uint32_t)local) : 0;
-  const VirconIrDebugHome *home = debug_home_for_slot(debug->homes, debug->home_count, slot);
+  const VirconIrDebugHome *home = active_debug_home(debug, slot);
   if (type == WASM_VALUE_I64) {
     /* A parameter's high word is above its low word. Local pairs grow
      * downward, so their aggregate starts at the high word instead. */
     bool parameter = available && (uint64_t)local < function->param_count;
     int high = slot + (parameter ? 1 : -1);
-    if (!available || home != NULL || debug_home_for_slot(debug->homes, debug->home_count, high) != NULL)
+    if (!available || home != NULL || active_debug_home(debug, high) != NULL)
       return fprintf(file, ";@var %s loc=- optimized-out\n", name) >= 0;
     return fprintf(file, ";@var %s loc=BP%+d type=struct:i64:2{lo:uint@%d;hi:uint@%d}\n",
                    name, parameter ? slot : high, parameter ? 0 : 1, parameter ? 1 : 0) >= 0;
@@ -228,8 +241,7 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
     if (changes_only && debug_home_for_slot(node->debug_homes, node->debug_home_count, slot) == NULL)
       continue;
     if (type == WASM_VALUE_I64 && i >= function->param_count &&
-        (debug_home_for_slot(debug->homes, debug->home_count, slot) != NULL ||
-         debug_home_for_slot(debug->homes, debug->home_count, slot - 1) != NULL))
+        (active_debug_home(debug, slot) != NULL || active_debug_home(debug, slot - 1) != NULL))
       continue; /* A named aggregate needs both words in the frame. */
     bool ambiguous = false;
     for (size_t other = 0; other < count; ++other)
@@ -414,6 +426,7 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
     debug->frame = NULL;
     debug->ranged_frame = NULL;
     debug->home_count = 0;
+    debug->loop_home_count = 0;
   }
   bool homes_changed = node->debug_frame == NULL && node->debug_home_count != 0 && debug->frame != NULL;
   if (homes_changed && !apply_debug_homes(debug, node))

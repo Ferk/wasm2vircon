@@ -907,6 +907,7 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
     if (node->debug_function_end)
       debug_function_open = false;
     if (node->debug_home_count > VIRCON_IR_FRAME_SLOT_LIMIT ||
+        (node->kind == VIRCON_IR_NODE_LABEL && node->debug_home_count > VIRCON_IR_LOOP_HOME_LIMIT) ||
         (node->debug_homes == NULL) != (node->debug_home_count == 0) ||
         (node->debug_home_count != 0 && (!debug_function_open || node->kind == VIRCON_IR_NODE_POINTER))) {
       problem = "invalid debug home metadata";
@@ -1525,7 +1526,7 @@ static void register_use_def_with_callees(const VirconIrProgram *program, const 
 /* Publish only local words colored by this frame. Liveness is for the
  * original frame word, so a reused physical register is never reported
  * after its source value dies. */
-static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, size_t end,
+static bool record_scalar_debug_homes(VirconIrProgram *program, size_t first, size_t end,
                                       const int32_t *slots, const int *colors, size_t slot_count,
                                       uint64_t *live_ins, uint64_t *live_outs, size_t words) {
   size_t anchor = first;
@@ -1538,14 +1539,14 @@ static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, si
       break;
   }
   if (anchor == end || local_words == 0 || !program->nodes[anchor].debug_frame_locals)
-    return;
+    return true;
 
   size_t candidates[VIRCON_IR_FRAME_SLOT_LIMIT], candidate_count = 0;
   for (size_t i = 0; i < slot_count; ++i)
     if (colors[i] >= 0 && slots[i] < 0 && -(int64_t)slots[i] <= local_words)
       candidates[candidate_count++] = i;
   if (candidate_count == 0)
-    return;
+    return true;
 
   FrameLivenessSet previous = {0};
   for (size_t i = anchor; i < end; ++i) {
@@ -1554,7 +1555,7 @@ static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, si
       continue;
     if (node->opcode == VIRCON_IR_OPCODE_POP && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
         node->operands[0].reg == VIRCON_IR_REGISTER_BP)
-      return;
+      return true;
     uint64_t *liveness = i == anchor ? live_outs : live_ins;
     FrameLivenessSet current = {.words = liveness + (i - first) * words};
     VirconIrDebugHome changes[VIRCON_IR_FRAME_SLOT_LIMIT];
@@ -1570,19 +1571,20 @@ static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, si
       continue;
     node->debug_homes = malloc(change_count * sizeof(*node->debug_homes));
     if (node->debug_homes == NULL) {
-      /* Allocation can still proceed. Withdraw the local records as a group
-       * so a partially recorded timeline cannot claim a stale frame word. */
-      for (size_t j = anchor; j < i; ++j) {
-        free(program->nodes[j].debug_homes);
-        program->nodes[j].debug_homes = NULL;
-        program->nodes[j].debug_home_count = 0;
-      }
-      program->nodes[anchor].debug_frame_locals = false;
-      return;
+      /* Keep this frame uncolored if the full timeline cannot be retained.
+       * Label records still describe its dedicated loop registers. */
+      for (size_t j = anchor; j < i; ++j)
+        if (program->nodes[j].kind == VIRCON_IR_NODE_INSTRUCTION) {
+          free(program->nodes[j].debug_homes);
+          program->nodes[j].debug_homes = NULL;
+          program->nodes[j].debug_home_count = 0;
+        }
+      return false;
     }
     memcpy(node->debug_homes, changes, change_count * sizeof(*changes));
     node->debug_home_count = change_count;
   }
+  return true;
 }
 
 /* Allocate one native frame. A frame word is a mutable virtual scalar, not an
@@ -1757,7 +1759,8 @@ static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, 
           break;
         }
   }
-  record_scalar_debug_homes(program, first, end, slots, colors, slot_count, live_ins, live_outs, words);
+  if (!record_scalar_debug_homes(program, first, end, slots, colors, slot_count, live_ins, live_outs, words))
+    goto done;
   for (size_t i = first; i < end; ++i) {
     VirconIrNode *node = &program->nodes[i];
     for (size_t j = 0; j < node->operand_count; ++j) {

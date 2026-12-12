@@ -141,6 +141,7 @@ typedef struct VirconIrDebugHome {
 } VirconIrDebugHome;
 
 #define VIRCON_IR_FRAME_SLOT_LIMIT 512u
+#define VIRCON_IR_LOOP_HOME_LIMIT 2u
 
 /* One structured instruction, label, or immutable pointer-data entry. */
 typedef struct VirconIrNode {
