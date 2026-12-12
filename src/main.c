@@ -654,18 +654,13 @@ int main(int argc, char **argv) {
                      validate_only ? "validating" : "translating", input_path, entry_name, input_optimization_name);
   if (stats_format != STATS_NONE)
     stats.times_ms[0] = cpu_time_ms();
-  /* The scalar allocator tracks its own local homes. Other rewriting
-   * passes still need their own location tracking before they can join it. */
-  lowering_options.stable_debug_locals = true;
-  bool scalar_debug_locals = passes[PASS_SCALAR_ALLOCATION];
-  for (size_t pass = 0; pass < PASS_COUNT; ++pass) {
-    if (passes[pass]) {
+  /* The two register-promotion passes each track their own homes. Combining
+   * them or rewriting the resulting assignments needs further tracking. */
+  lowering_options.stable_debug_locals = !(passes[PASS_SCALAR_ALLOCATION] && passes[PASS_LOOP_VERSIONING]);
+  for (size_t pass = 0; pass < PASS_COUNT; ++pass)
+    if (passes[pass] && pass != PASS_SCALAR_ALLOCATION && pass != PASS_LOOP_VERSIONING &&
+        pass != PASS_CALL_CLOBBERS && pass != PASS_SPILL_COMPACTION)
       lowering_options.stable_debug_locals = false;
-      if (pass != PASS_SCALAR_ALLOCATION && pass != PASS_CALL_CLOBBERS && pass != PASS_SPILL_COMPACTION)
-        scalar_debug_locals = false;
-    }
-  }
-  lowering_options.stable_debug_locals |= scalar_debug_locals;
   if (!wasm_module_load(input_path, entry_name, input_optimization, lowering_options.emit_debug,
                         lowering_options.stable_debug_locals, &module, &diagnostics)) {
     goto done;

@@ -133,9 +133,11 @@ typedef struct VirconIrOperand {
   char *symbol;
 } VirconIrOperand;
 
+enum { VIRCON_IR_DEBUG_FRAME_SLOT = -2, VIRCON_IR_DEBUG_UNAVAILABLE = -1 };
+
 typedef struct VirconIrDebugHome {
   int32_t slot;
-  int reg; /* A scalar allocation register, or -1 when the value is dead. */
+  int reg; /* A register, VIRCON_IR_DEBUG_FRAME_SLOT, or VIRCON_IR_DEBUG_UNAVAILABLE. */
 } VirconIrDebugHome;
 
 #define VIRCON_IR_FRAME_SLOT_LIMIT 512u
@@ -156,7 +158,7 @@ typedef struct VirconIrNode {
   /* Borrowed metadata on the last prologue instruction. */
   const struct WasmFunction *debug_frame;
   bool debug_frame_locals;
-  /* Changes at this instruction, or after it when it opens debug_frame. */
+  /* Changes at this node, or after it when it opens debug_frame. */
   VirconIrDebugHome *debug_homes;
   size_t debug_home_count;
   /* Nonzero only for the compiler prologue SETS that zeros BP-relative locals. */

@@ -908,13 +908,13 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
       debug_function_open = false;
     if (node->debug_home_count > VIRCON_IR_FRAME_SLOT_LIMIT ||
         (node->debug_homes == NULL) != (node->debug_home_count == 0) ||
-        (node->debug_home_count != 0 && (!debug_function_open || node->kind != VIRCON_IR_NODE_INSTRUCTION))) {
+        (node->debug_home_count != 0 && (!debug_function_open || node->kind == VIRCON_IR_NODE_POINTER))) {
       problem = "invalid debug home metadata";
       goto invalid;
     }
     for (size_t i = 0; i < node->debug_home_count; ++i) {
       const VirconIrDebugHome *home = &node->debug_homes[i];
-      if (home->slot >= 0 || home->reg < -1 || home->reg > VIRCON_IR_REGISTER_R13) {
+      if (home->slot == 0 || home->reg < VIRCON_IR_DEBUG_FRAME_SLOT || home->reg > VIRCON_IR_REGISTER_R13) {
         problem = "invalid debug home location";
         goto invalid;
       }
@@ -1563,7 +1563,7 @@ static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, si
       size_t slot = candidates[c];
       bool live = frame_liveness_contains(current, slot);
       if (previous.words == NULL || live != frame_liveness_contains(previous, slot))
-        changes[change_count++] = (VirconIrDebugHome){slots[slot], live ? colors[slot] : -1};
+        changes[change_count++] = (VirconIrDebugHome){slots[slot], live ? colors[slot] : VIRCON_IR_DEBUG_UNAVAILABLE};
     }
     previous = current;
     if (change_count == 0)

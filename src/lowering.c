@@ -162,7 +162,7 @@ typedef struct Context {
   const WasmFunction *function;
   VirconIrProgram *program;
   Diagnostics *diagnostics;
-  bool optimization_remarks, disable_loop_versioning, emit_debug;
+  bool optimization_remarks, disable_loop_versioning, emit_debug, track_loop_homes;
   size_t direct_conditions, safe_conversions;
   Target *targets;
   size_t target_count, target_capacity;
@@ -2552,6 +2552,30 @@ static bool emit_loop_fast_guard(Context *context, const LoopFastPath *plan, con
   return true;
 }
 
+/* The guard initializes the dedicated registers before the fast label.
+ * The checked copy starts in the frame and each fast exit writes it back. */
+static bool record_loop_debug_homes(Context *context, const LoopFastPath *plan, bool fast) {
+  if (!context->track_loop_homes || !plan->promote_loop_locals)
+    return true;
+  VirconIrNode *label = &context->program->nodes[context->program->count - 1];
+  label->debug_home_count = plan->scaled_index ? 1 : 2;
+  label->debug_homes = malloc(label->debug_home_count * sizeof(*label->debug_homes));
+  if (label->debug_homes == NULL) {
+    diagnostics_error(context->diagnostics, "out of memory retaining loop debug homes");
+    return false;
+  }
+  label->debug_homes[0] = (VirconIrDebugHome){
+      vircon_frame_slot(context->function, plan->counter_local),
+      fast ? VIRCON_IR_REGISTER_R9 : VIRCON_IR_DEBUG_FRAME_SLOT,
+  };
+  if (!plan->scaled_index)
+    label->debug_homes[1] = (VirconIrDebugHome){
+        vircon_frame_slot(context->function, plan->base_local),
+        fast ? VIRCON_IR_REGISTER_R11 : VIRCON_IR_DEBUG_FRAME_SLOT,
+    };
+  return true;
+}
+
 /* Emits one copy of a structured loop body, selecting whether the surrounding
  * runtime guard permits its affine memory accesses to bypass bounds checks. */
 static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFastPath *plan,
@@ -2562,7 +2586,7 @@ static bool lower_loop_copy(Context *context, const WasmExpr *loop, const LoopFa
 
   if (!push_target(context, loop->name, label, (Value){0}))
     return false;
-  if (!emit_label(context, label)) {
+  if (!emit_label(context, label) || !record_loop_debug_homes(context, plan, fast)) {
     target = pop_target(context);
     free(target.label);
     return false;
@@ -6158,6 +6182,8 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
   context.optimization_remarks = options != NULL && options->optimization_remarks;
   context.disable_loop_versioning = options != NULL && options->disable_loop_versioning;
   context.emit_debug = options != NULL && options->emit_debug;
+  context.track_loop_homes = context.emit_debug && options->stable_debug_locals &&
+      (function->debug_locals != NULL || function->debug_variable_count != 0);
   context.memory_bytes = memory_bytes;
   context.memory_can_grow = memory_can_grow;
   context.preferred_result_register = -1;

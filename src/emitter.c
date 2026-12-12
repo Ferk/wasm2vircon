@@ -167,6 +167,27 @@ static const VirconIrDebugHome *debug_home_for_slot(const VirconIrDebugHome *hom
   return NULL;
 }
 
+static bool apply_debug_homes(DebugEmission *debug, const VirconIrNode *node) {
+  for (size_t i = 0; i < node->debug_home_count; ++i) {
+    VirconIrDebugHome home = node->debug_homes[i];
+    size_t index = 0;
+    while (index < debug->home_count && debug->homes[index].slot != home.slot)
+      ++index;
+    if (home.reg == VIRCON_IR_DEBUG_FRAME_SLOT) {
+      if (index < debug->home_count)
+        debug->homes[index] = debug->homes[--debug->home_count];
+    } else {
+      if (index == debug->home_count) {
+        if (index == VIRCON_IR_FRAME_SLOT_LIMIT)
+          return false;
+        ++debug->home_count;
+      }
+      debug->homes[index] = home;
+    }
+  }
+  return true;
+}
+
 static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction *function,
                             const char *name, WasmValueType type, bool is_unsigned, int64_t local) {
   if (!open_frame_scope(file, debug))
@@ -395,14 +416,9 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
     debug->home_count = 0;
   }
   bool homes_changed = node->debug_frame == NULL && node->debug_home_count != 0 && debug->frame != NULL;
-  if (homes_changed)
-    for (size_t i = 0; i < node->debug_home_count; ++i)
-      for (size_t j = 0; j < debug->home_count; ++j)
-        if (node->debug_homes[i].slot == debug->homes[j].slot) {
-          debug->homes[j].reg = node->debug_homes[i].reg;
-          break;
-        }
-  if (debug->ranged_frame != NULL && node->kind == VIRCON_IR_NODE_INSTRUCTION) {
+  if (homes_changed && !apply_debug_homes(debug, node))
+    return false;
+  if (debug->ranged_frame != NULL && (node->kind == VIRCON_IR_NODE_INSTRUCTION || homes_changed)) {
     /* A synthetic instruction with no verified offset ends any active home. */
     if ((homes_changed || node->debug_wasm_address != debug->previous_wasm_address) &&
         !emit_ranged_variables(file, debug, node->debug_wasm_address, homes_changed))
@@ -414,10 +430,8 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
     return false;
   if (node->debug_frame != NULL) {
     debug->frame = node->debug_frame;
-    debug->home_count = node->debug_home_count;
-    if (debug->home_count != 0)
-      memcpy(debug->homes, node->debug_homes, debug->home_count * sizeof(*debug->homes));
-    if (!emit_debug_variables(file, debug, node->debug_frame, node->debug_frame_locals, node, false))
+    if (!apply_debug_homes(debug, node) ||
+        !emit_debug_variables(file, debug, node->debug_frame, node->debug_frame_locals, node, false))
       return false;
     if (node->debug_frame_locals && node->debug_frame->debug_variable_count != 0)
       debug->ranged_frame = node->debug_frame;

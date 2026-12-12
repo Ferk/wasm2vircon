@@ -2553,7 +2553,7 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
   }
   for (index = 0; index < module->function_count; ++index) {
     WasmFunction *function = &module->functions[index];
-    if (function->debug_locals != NULL)
+    if (!ranged_debug && function->debug_locals != NULL)
       discard_mutable_parameter_names(function, function->body);
   }
   if (!read_data_segments(source, module, metadata.active_data_offsets_are_i32_const, diagnostics))

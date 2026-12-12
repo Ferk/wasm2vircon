@@ -98,6 +98,12 @@ register can be reused, and a BP-relative location for locals that stay in
 the frame. Call-clobber analysis and spill compaction can be enabled in this
 mode. Other optimization passes still need location tracking.
 
+With `-g -O0 -floop-versioning`, the debugger follows loop counters and
+Wasm byte pointers in the dedicated registers of the fast loop. It shows
+their frame slots in the checked copy and after the loop writes back the
+values. Use scalar allocation and loop versioning separately for these
+debugger records.
+
 Named `i64` values and direct DWARF 64-bit integer locations are shown as
 two unsigned words, `lo` and `hi`, when both words are adjacent in the
 frame. Use `print NAME.lo` or `print NAME.hi` to inspect either word.
