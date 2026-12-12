@@ -770,7 +770,6 @@ void vircon_ir_optimize_local(VirconIrProgram *program) {
 
 /* A compact bit set used by the frame-slot liveness pass. The pass is kept
  * independent of Wasm and only reasons about compiler-owned BP-relative words. */
-#define FRAME_LIVENESS_SLOT_LIMIT 512u
 
 typedef struct FrameLivenessSet {
   uint64_t *words;
@@ -907,7 +906,8 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
       debug_function_open = true;
     if (node->debug_function_end)
       debug_function_open = false;
-    if ((node->debug_homes == NULL) != (node->debug_home_count == 0) ||
+    if (node->debug_home_count > VIRCON_IR_FRAME_SLOT_LIMIT ||
+        (node->debug_homes == NULL) != (node->debug_home_count == 0) ||
         (node->debug_home_count != 0 && (!debug_function_open || node->kind != VIRCON_IR_NODE_INSTRUCTION))) {
       problem = "invalid debug home metadata";
       goto invalid;
@@ -1299,7 +1299,7 @@ done:
  * target or a later function path remain intact. If the IR is malformed or a
  * slot table would be too large, this optimization simply declines to act. */
 void vircon_ir_eliminate_dead_frame_stores(VirconIrProgram *program) {
-  int32_t slots[FRAME_LIVENESS_SLOT_LIMIT];
+  int32_t slots[VIRCON_IR_FRAME_SLOT_LIMIT];
   size_t slot_count = 0, word_count, liveness_word_count, node_count = program->count;
   size_t index, operand_index, label_count = 0, label_index = 0;
   uint64_t *uses = NULL, *definitions = NULL, *live_ins = NULL, *live_outs = NULL;
@@ -1320,7 +1320,7 @@ void vircon_ir_eliminate_dead_frame_stores(VirconIrProgram *program) {
         continue;
       slot = operand->has_displacement ? operand->displacement : 0;
       if (!find_frame_liveness_slot(slots, slot_count, slot, &slot_index)) {
-        if (slot_count == FRAME_LIVENESS_SLOT_LIMIT) {
+        if (slot_count == VIRCON_IR_FRAME_SLOT_LIMIT) {
           valid = false;
           break;
         }
@@ -1540,7 +1540,7 @@ static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, si
   if (anchor == end || local_words == 0 || !program->nodes[anchor].debug_frame_locals)
     return;
 
-  size_t candidates[FRAME_LIVENESS_SLOT_LIMIT], candidate_count = 0;
+  size_t candidates[VIRCON_IR_FRAME_SLOT_LIMIT], candidate_count = 0;
   for (size_t i = 0; i < slot_count; ++i)
     if (colors[i] >= 0 && slots[i] < 0 && -(int64_t)slots[i] <= local_words)
       candidates[candidate_count++] = i;
@@ -1557,7 +1557,7 @@ static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, si
       return;
     uint64_t *liveness = i == anchor ? live_outs : live_ins;
     FrameLivenessSet current = {.words = liveness + (i - first) * words};
-    VirconIrDebugHome changes[FRAME_LIVENESS_SLOT_LIMIT];
+    VirconIrDebugHome changes[VIRCON_IR_FRAME_SLOT_LIMIT];
     size_t change_count = 0;
     for (size_t c = 0; c < candidate_count; ++c) {
       size_t slot = candidates[c];
@@ -1592,11 +1592,11 @@ static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, si
 static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, size_t first, size_t end,
                                     const NativeFrames *frames) {
   size_t rewritten = 0;
-  int32_t slots[FRAME_LIVENESS_SLOT_LIMIT];
-  bool eligible[FRAME_LIVENESS_SLOT_LIMIT];
-  size_t references[FRAME_LIVENESS_SLOT_LIMIT] = {0}, slot_count = 0, count = end - first;
-  uint32_t forbidden[FRAME_LIVENESS_SLOT_LIMIT] = {0};
-  int colors[FRAME_LIVENESS_SLOT_LIMIT];
+  int32_t slots[VIRCON_IR_FRAME_SLOT_LIMIT];
+  bool eligible[VIRCON_IR_FRAME_SLOT_LIMIT];
+  size_t references[VIRCON_IR_FRAME_SLOT_LIMIT] = {0}, slot_count = 0, count = end - first;
+  uint32_t forbidden[VIRCON_IR_FRAME_SLOT_LIMIT] = {0};
+  int colors[VIRCON_IR_FRAME_SLOT_LIMIT];
   uint64_t *uses = NULL, *definitions = NULL, *live_ins = NULL, *live_outs = NULL, *interference = NULL;
   uint32_t *reg_uses = NULL, *reg_definitions = NULL, *reg_ins = NULL, *reg_outs = NULL;
   bool *unknown_reads = NULL;
@@ -1612,7 +1612,7 @@ static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, 
       if (!frame_slot_operand(operand, &slot) || slot >= 0)
         continue;
       if (!find_frame_liveness_slot(slots, slot_count, slot, &index)) {
-        if (slot_count == FRAME_LIVENESS_SLOT_LIMIT)
+        if (slot_count == VIRCON_IR_FRAME_SLOT_LIMIT)
           return 0;
         index = slot_count++;
         slots[index] = slot;

@@ -654,7 +654,7 @@ int main(int argc, char **argv) {
                      validate_only ? "validating" : "translating", input_path, entry_name, input_optimization_name);
   if (stats_format != STATS_NONE)
     stats.times_ms[0] = cpu_time_ms();
-  /* The scalar allocator tracks its own named locals. Other rewriting
+  /* The scalar allocator tracks its own local homes. Other rewriting
    * passes still need their own location tracking before they can join it. */
   lowering_options.stable_debug_locals = true;
   bool scalar_debug_locals = passes[PASS_SCALAR_ALLOCATION];
@@ -665,11 +665,11 @@ int main(int argc, char **argv) {
         scalar_debug_locals = false;
     }
   }
+  lowering_options.stable_debug_locals |= scalar_debug_locals;
   if (!wasm_module_load(input_path, entry_name, input_optimization, lowering_options.emit_debug,
                         lowering_options.stable_debug_locals, &module, &diagnostics)) {
     goto done;
   }
-  lowering_options.stable_debug_locals |= scalar_debug_locals;
   if (!wasm_module_legalize_linker_artifacts(&module, &diagnostics)) {
     goto done;
   }

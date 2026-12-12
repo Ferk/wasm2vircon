@@ -138,6 +138,8 @@ typedef struct VirconIrDebugHome {
   int reg; /* A scalar allocation register, or -1 when the value is dead. */
 } VirconIrDebugHome;
 
+#define VIRCON_IR_FRAME_SLOT_LIMIT 512u
+
 /* One structured instruction, label, or immutable pointer-data entry. */
 typedef struct VirconIrNode {
   VirconIrNodeKind kind;

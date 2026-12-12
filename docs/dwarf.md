@@ -91,12 +91,12 @@ exposes named Wasm scalar locals in their initialized frame slots. Assemble
 with `v32as -g` and keep the `.vbin.vars` sidecar beside the ROM. Break inside
 the function after its prologue and run `info locals` or `print NAME` in v32sim.
 
-Use `-g -O0 -fscalar-allocation` to inspect named Wasm locals with the
-scalar allocator enabled. The debugger shows a register while the allocated
-value is live, `<optimized out>` when its register can be reused, and a
-BP-relative location for locals that stay in the frame. Call-clobber analysis
-and spill compaction can be enabled in this mode. DWARF lexical and
-location-list records still require the baseline backend.
+Use `-g -O0 -fscalar-allocation --input-optimization=none` to inspect Wasm
+and DWARF locals with the scalar allocator enabled. The debugger shows a
+register while the allocated value is live, `<optimized out>` when its
+register can be reused, and a BP-relative location for locals that stay in
+the frame. Call-clobber analysis and spill compaction can be enabled in this
+mode. Other optimization passes still need location tracking.
 
 Named `i64` values and direct DWARF 64-bit integer locations are shown as
 two unsigned words, `lo` and `hi`, when both words are adjacent in the
