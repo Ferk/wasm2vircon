@@ -613,6 +613,31 @@ if(V32AS AND V32SIM AND V32SIM_BIOS AND PACKROM)
   endforeach()
 endif()
 
+if(CLANG AND WASM_LD)
+  set(fixed_frame "${work}/clang-fixed-frame")
+  run_checked("${CLANG}" --target=wasm32 -gdwarf-4 -O0 -ffreestanding -c
+    "${TESTS_DIR}/dwarf/clang-fixed-frame.c" -o "${fixed_frame}.o")
+  run_checked("${WASM_LD}" --no-entry --export=debug_entry -o "${fixed_frame}.wasm" "${fixed_frame}.o")
+  run_checked("${TOOL}" -g -O0 --input-optimization=none --entry debug_entry --check-ir
+    "${fixed_frame}.wasm" -o "${fixed_frame}.asm")
+  file(READ "${fixed_frame}.asm" assembly)
+  if(NOT assembly MATCHES ";@var value loc=@0x[0-9A-Fa-f]+ type=int" OR
+      NOT assembly MATCHES ";@var sum loc=@0x[0-9A-Fa-f]+ type=int")
+    message(FATAL_ERROR "the fixed Wasm frame did not produce absolute word locations")
+  endif()
+  if(V32AS AND V32SIM AND V32SIM_BIOS AND PACKROM)
+    run_checked("${V32AS}" -g -o "${fixed_frame}.vbin" "${fixed_frame}.asm")
+    run_debug_simulator("${fixed_frame}" "break clang-fixed-frame.c:5\ncontinue\ninfo locals\nquit\n")
+    if(NOT output MATCHES "value = 37" OR output MATCHES "sum =")
+      message(FATAL_ERROR "a linear-memory variable appeared before its initializing store:\n${output}")
+    endif()
+    run_debug_simulator("${fixed_frame}" "break clang-fixed-frame.c:6\ncontinue\ninfo locals\nquit\n")
+    if(NOT output MATCHES "value = 37" OR NOT output MATCHES "sum = 42")
+      message(FATAL_ERROR "v32sim did not recover the source variables from linear memory:\n${output}")
+    endif()
+  endif()
+endif()
+
 # Names that collide under v32sim's case-insensitive lookup use unique indices.
 file(READ "${TESTS_DIR}/dwarf/accepted.wat" collision)
 string(REPLACE "$worker" "$Main" collision "${collision}")

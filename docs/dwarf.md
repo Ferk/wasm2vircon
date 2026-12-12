@@ -108,9 +108,15 @@ still need location tracking.
 Named `i64` values and direct DWARF 64-bit integer locations are shown as
 two unsigned words, `lo` and `hi`, when both words are adjacent in the
 frame. Use `print NAME.lo` or `print NAME.hi` to inspect either word.
-Register-allocated pairs and values on the Wasm linear-memory stack still
-need additional location support. Clang commonly uses the linear-memory
-stack for source variables at `-O0`.
+Register-allocated pairs still need additional location support.
+
+Clang commonly uses the Wasm linear-memory stack for source variables at
+`-O0`. The compiler can show a frame-relative variable in a straight-line
+leaf function when the module never changes its Wasm stack pointer. It
+translates the byte address to an absolute Vircon32 word address and
+exposes the value only after its initializing store. This requires an
+aligned 32-bit or 64-bit location. Dynamic frame addresses require support
+in the debugger.
 
 ### Source paths from another build
 

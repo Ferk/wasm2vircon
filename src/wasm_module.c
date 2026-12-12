@@ -13,6 +13,7 @@
 
 #include "wasm_dwarf.h"
 #include "wasm_offsets.h"
+#include "target_layout.h"
 
 /* Enables every Binaryen proposal while decoding so unsupported constructs can
  * reach the compiler-owned validator. Bulk memory is named explicitly because
@@ -1760,7 +1761,102 @@ typedef struct DwarfVariableContext {
   const WasmDwarfInfo *dwarf;
   WasmModule *module;
   bool ranged_debug;
+  bool fixed_stack_pointer;
 } DwarfVariableContext;
+
+static bool assigns_stack_pointer(const WasmExpr *expr) {
+  if (expr == NULL)
+    return false;
+  if (expr->kind == WASM_EXPR_STACK_POINTER_SET)
+    return true;
+  for (size_t i = 0; i < expr->child_count; ++i)
+    if (assigns_stack_pointer(expr->children[i]))
+      return true;
+  return false;
+}
+
+static bool has_fixed_stack_pointer(const WasmModule *module) {
+  if (!module->stack_pointer_global_is_valid)
+    return false;
+  for (size_t i = 0; i < module->function_count; ++i)
+    if (assigns_stack_pointer(module->functions[i].body))
+      return false;
+  return true;
+}
+
+/* Restrict absolute frame locations to one straight-line invocation at a
+ * time, with no control-flow path that bypasses the frame initialization. */
+static bool is_fixed_frame_leaf(const WasmExpr *expr, uint32_t base, unsigned *writes) {
+  switch (expr->kind) {
+  case WASM_EXPR_CALL: case WASM_EXPR_CALL_INDIRECT: case WASM_EXPR_IF: case WASM_EXPR_LOOP:
+  case WASM_EXPR_BR: case WASM_EXPR_BR_IF: case WASM_EXPR_BR_TABLE:
+    return false;
+  case WASM_EXPR_LOCAL_SET:
+    if (expr->index == base && ++*writes > 1)
+      return false;
+    break;
+  default: break;
+  }
+  for (size_t i = 0; i < expr->child_count; ++i)
+    if (!is_fixed_frame_leaf(expr->children[i], base, writes))
+      return false;
+  return true;
+}
+
+static uint32_t first_debug_address(const WasmExpr *expr) {
+  uint32_t address = expr->debug_wasm_address != 0 ? expr->debug_wasm_address : UINT32_MAX;
+  for (size_t i = 0; i < expr->child_count; ++i) {
+    uint32_t child = first_debug_address(expr->children[i]);
+    if (child < address)
+      address = child;
+  }
+  return address;
+}
+
+/* Prove the byte address and start after the first matching store, rather
+ * than showing a prior invocation's memory during the prologue. */
+static bool resolve_fixed_frame_location(const WasmModule *module, const WasmFunction *function,
+                                         WasmValueType type, uint32_t local, int32_t offset,
+                                         WasmCodeSpan *range, uint32_t *word) {
+  const WasmExpr *body = function->body;
+  unsigned writes = 0;
+  if (body->kind != WASM_EXPR_BLOCK || body->child_count < 3 || offset < 0 ||
+      !is_fixed_frame_leaf(body, local, &writes))
+    return false;
+  const WasmExpr *setup = body->children[0];
+  if (setup->kind != WASM_EXPR_LOCAL_SET || setup->is_tee || setup->index != local || setup->child_count != 1)
+    return false;
+  const WasmExpr *origin = setup->children[0];
+  uint32_t subtract = 0;
+  if (origin->kind == WASM_EXPR_BINARY && origin->binary_op == WASM_BINARY_SUB &&
+      origin->child_count == 2 && origin->children[1]->kind == WASM_EXPR_I32_CONST) {
+    subtract = (uint32_t)origin->children[1]->i32_value;
+    origin = origin->children[0];
+  }
+  if (origin->kind != WASM_EXPR_STACK_POINTER_GET || subtract > module->stack_pointer_initial)
+    return false;
+  uint32_t width = type == WASM_VALUE_I64 ? 8u : 4u;
+  uint64_t address = (uint64_t)(module->stack_pointer_initial - subtract) + (uint32_t)offset;
+  if (address % VIRCON_WORD_BYTES != 0 || address + width > VIRCON_LINEAR_MEMORY_BYTES ||
+      address + width > (uint64_t)module->memory_initial_pages * VIRCON_WASM_PAGE_BYTES)
+    return false;
+
+  for (size_t i = 1; i + 1 < body->child_count; ++i) {
+    const WasmExpr *store = body->children[i];
+    if (store->kind != WASM_EXPR_STORE || store->value_type != type || store->bytes != width ||
+        store->offset != (uint32_t)offset || store->child_count != 2 || store->debug_wasm_address == 0 ||
+        store->children[0]->kind != WASM_EXPR_LOCAL_GET || store->children[0]->index != local)
+      continue;
+    uint32_t initialized = first_debug_address(body->children[i + 1]);
+    if (initialized <= store->debug_wasm_address || initialized >= range->end)
+      return false;
+    if (range->start < initialized)
+      range->start = initialized;
+    *word = VIRCON_LINEAR_MEMORY_BASE + (uint32_t)(address / VIRCON_WORD_BYTES);
+    return true;
+  }
+  return false;
+}
 
 static bool has_debug_address(const WasmExpr *expr, WasmCodeSpan range) {
   if (expr->debug_wasm_address >= range.start && expr->debug_wasm_address < range.end)
@@ -1799,7 +1895,7 @@ static bool retain_debug_scope(WasmFunction *function, const WasmDwarfVariable *
 
 /* Location-list entries arrive together, in address order, for each DIE. */
 static bool append_debug_range(WasmFunction *function, const WasmDwarfVariable *source,
-                               WasmValueType type, WasmCodeSpan range, uint32_t local) {
+                               WasmValueType type, WasmCodeSpan range, uint32_t location, bool linear_memory) {
   size_t count = function->debug_variable_count;
   WasmDebugVariable *variable = count == 0 ? NULL : &function->debug_variables[count - 1];
   if (variable == NULL || variable->die_offset != source->die_offset) {
@@ -1816,10 +1912,11 @@ static bool append_debug_range(WasmFunction *function, const WasmDwarfVariable *
     *variable = (WasmDebugVariable){
         .die_offset = source->die_offset,
         .scope = scope,
-        .visible_from = source->visible_from,
+        .visible_from = linear_memory ? range.start : source->visible_from,
         .name = copy_string(source->name),
         .type = type,
         .is_unsigned = source->kind == WASM_DWARF_UNSIGNED,
+        .linear_memory = linear_memory,
     };
     ++function->debug_variable_count;
     if (variable->name == NULL)
@@ -1831,15 +1928,17 @@ static bool append_debug_range(WasmFunction *function, const WasmDwarfVariable *
   if (ranges == NULL)
     return false;
   variable->ranges = ranges;
-  ranges[variable->range_count++] = (WasmDebugRange){range.start, range.end, local};
+  ranges[variable->range_count++] = (WasmDebugRange){range.start, range.end, location};
   return true;
 }
 
 /* Require an exact original body and a matching type for every native home. */
-static bool bind_dwarf_variable(void *opaque, const WasmDwarfVariable *source, WasmCodeSpan range, uint32_t local) {
+static bool bind_dwarf_variable(void *opaque, const WasmDwarfVariable *source, WasmCodeSpan range,
+                                uint32_t local, const int32_t *frame_offset) {
   DwarfVariableContext *context = opaque;
   WasmCodeSpan body = source->body;
-  bool fixed_parameter = source->is_parameter && range.start == body.start && range.end == body.end;
+  bool fixed_parameter = frame_offset == NULL && source->is_parameter &&
+                         range.start == body.start && range.end == body.end;
   if (!usable_debug_name(source->name) || (!fixed_parameter && !context->ranged_debug))
     return true;
   for (size_t i = 0; i < context->dwarf->function_count; ++i) {
@@ -1855,13 +1954,20 @@ static bool bind_dwarf_variable(void *opaque, const WasmDwarfVariable *source, W
     WasmValueType type = incoming ? function->params[local] : function->locals[local - function->param_count];
     WasmValueType expected = source->kind == WASM_DWARF_I64 ? WASM_VALUE_I64 :
                              source->kind == WASM_DWARF_FLOAT ? WASM_VALUE_F32 : WASM_VALUE_I32;
+    WasmFunction *out = &context->module->functions[function->index];
+    if (frame_offset != NULL) {
+      uint32_t word;
+      if (context->fixed_stack_pointer && type == WASM_VALUE_I32 &&
+          resolve_fixed_frame_location(context->module, function, expected, local, *frame_offset, &range, &word))
+        return append_debug_range(out, source, expected, range, word, true);
+      return true;
+    }
     if (type != expected)
       return true;
-    WasmFunction *out = &context->module->functions[function->index];
     if (fixed_parameter && incoming)
       return set_debug_local(out, local, source->name, source->kind == WASM_DWARF_UNSIGNED);
     if (context->ranged_debug && has_debug_address(function->body, range))
-      return append_debug_range(out, source, type, range, local);
+      return append_debug_range(out, source, type, range, local, false);
     return true;
   }
   return true;
@@ -2546,10 +2652,17 @@ bool wasm_module_load(const char *path, const char *entry_name, WasmInputOptimiz
   }
   if (!map_expression_locations(source, (const unsigned char *)contents, &dwarf, &tags, diagnostics))
     goto fail;
-  DwarfVariableContext variables = {&dwarf, module, ranged_debug};
-  if (contents != NULL && !normalized_input && !wasm_dwarf_visit_variables(&dwarf, bind_dwarf_variable, &variables)) {
-    diagnostics_error(diagnostics, "out of memory retaining DWARF variables");
-    goto fail;
+  if (contents != NULL && !normalized_input && dwarf.debug_info.size != 0) {
+    DwarfVariableContext variables = {
+        .dwarf = &dwarf,
+        .module = module,
+        .ranged_debug = ranged_debug,
+        .fixed_stack_pointer = ranged_debug && has_fixed_stack_pointer(module),
+    };
+    if (!wasm_dwarf_visit_variables(&dwarf, bind_dwarf_variable, &variables)) {
+      diagnostics_error(diagnostics, "out of memory retaining DWARF variables");
+      goto fail;
+    }
   }
   for (index = 0; index < module->function_count; ++index) {
     WasmFunction *function = &module->functions[index];

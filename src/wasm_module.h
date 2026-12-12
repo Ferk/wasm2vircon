@@ -186,7 +186,8 @@ typedef struct WasmExpr {
 } WasmExpr;
 
 typedef struct WasmDebugRange {
-  uint32_t start, end, local;
+  uint32_t start, end;
+  uint32_t location; /* Wasm local index, or a RAM word address for linear memory. */
 } WasmDebugRange;
 
 typedef struct WasmDebugLocal {
@@ -207,7 +208,7 @@ typedef struct WasmDebugVariable {
   uint32_t visible_from;
   char *name;
   WasmValueType type;
-  bool is_unsigned;
+  bool is_unsigned, linear_memory;
   WasmDebugRange *ranges;
   size_t range_count;
 } WasmDebugVariable;

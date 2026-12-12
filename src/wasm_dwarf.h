@@ -81,11 +81,13 @@ typedef struct WasmDwarfVariable {
   const WasmDwarfScope *scopes;
   size_t scope_count;
   uint32_t visible_from;
+  uint32_t frame_local;
+  bool inline_location;
 } WasmDwarfVariable;
 
 typedef bool (*WasmDwarfVariableVisitor)(void *context, const WasmDwarfVariable *variable,
-                                       WasmCodeSpan range, uint32_t local);
-/* Visits scalar variables whose locations directly name Wasm locals. */
+                                         WasmCodeSpan range, uint32_t local, const int32_t *frame_offset);
+/* Visits direct Wasm-local locations and simple frame-relative locations. */
 bool wasm_dwarf_visit_variables(const WasmDwarfInfo *info, WasmDwarfVariableVisitor visit, void *context);
 
 /* Builds a byte-for-byte core/custom module view with DWARF sections omitted. */

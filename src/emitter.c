@@ -135,12 +135,12 @@ typedef struct DebugEmission {
 
 enum { DEBUG_HIDDEN = -2, DEBUG_UNAVAILABLE = -1 };
 
-static int64_t variable_local_at(const WasmDebugVariable *variable, uint32_t address) {
+static int64_t variable_location_at(const WasmDebugVariable *variable, uint32_t address) {
   if (address < variable->visible_from)
     return DEBUG_HIDDEN;
   for (size_t i = 0; i < variable->range_count && variable->ranges[i].start <= address; ++i)
     if (address < variable->ranges[i].end)
-      return variable->ranges[i].local;
+      return variable->ranges[i].location;
   return DEBUG_UNAVAILABLE;
 }
 
@@ -202,23 +202,29 @@ static const VirconIrDebugHome *active_debug_home(const DebugEmission *debug, in
 }
 
 static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction *function,
-                            const char *name, WasmValueType type, bool is_unsigned, int64_t local) {
+                            const char *name, WasmValueType type, bool is_unsigned,
+                            int64_t location, bool linear_memory) {
   if (!open_frame_scope(file, debug))
     return false;
-  bool available = local != DEBUG_UNAVAILABLE;
-  int slot = available ? vircon_frame_slot(function, (uint32_t)local) : 0;
+  bool available = location != DEBUG_UNAVAILABLE;
+  const char *type_name = type == WASM_VALUE_F32 ? "float" : is_unsigned ? "uint" : "int";
+  if (linear_memory && available) {
+    if (type == WASM_VALUE_I64)
+      type_name = "struct:i64:2{lo:uint@0;hi:uint@1}";
+    return fprintf(file, ";@var %s loc=@0x%08" PRIX32 " type=%s\n", name, (uint32_t)location, type_name) >= 0;
+  }
+  int slot = available ? vircon_frame_slot(function, (uint32_t)location) : 0;
   const VirconIrDebugHome *home = active_debug_home(debug, slot);
   if (type == WASM_VALUE_I64) {
     /* A parameter's high word is above its low word. Local pairs grow
      * downward, so their aggregate starts at the high word instead. */
-    bool parameter = available && (uint64_t)local < function->param_count;
+    bool parameter = available && (uint64_t)location < function->param_count;
     int high = slot + (parameter ? 1 : -1);
     if (!available || home != NULL || active_debug_home(debug, high) != NULL)
       return fprintf(file, ";@var %s loc=- optimized-out\n", name) >= 0;
     return fprintf(file, ";@var %s loc=BP%+d type=struct:i64:2{lo:uint@%d;hi:uint@%d}\n",
                    name, parameter ? slot : high, parameter ? 0 : 1, parameter ? 1 : 0) >= 0;
   }
-  const char *type_name = type == WASM_VALUE_F32 ? "float" : is_unsigned ? "uint" : "int";
   if (!available || (home != NULL && home->reg < 0))
     return fprintf(file, ";@var %s loc=- type=%s optimized-out\n", name, type_name) >= 0;
   if (home != NULL)
@@ -250,7 +256,7 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
         ambiguous = true;
         break;
       }
-    if (!ambiguous && !emit_debug_home(file, debug, function, local->name, type, local->is_unsigned, i))
+    if (!ambiguous && !emit_debug_home(file, debug, function, local->name, type, local->is_unsigned, i, false))
       return false;
   }
   return true;
@@ -303,10 +309,11 @@ static bool emit_scope_variables(FILE *file, DebugEmission *debug, size_t scope,
   const WasmFunction *function = debug->ranged_frame;
   for (size_t i = 0; i < function->debug_variable_count; ++i) {
     const WasmDebugVariable *variable = &function->debug_variables[i];
-    int64_t local = variable_local_at(variable, address);
-    if (variable->scope == scope && local != DEBUG_HIDDEN &&
+    int64_t location = variable_location_at(variable, address);
+    if (variable->scope == scope && location != DEBUG_HIDDEN &&
         count_scope_variables(function, scope, variable->name) == 1 &&
-        !emit_debug_home(file, debug, function, variable->name, variable->type, variable->is_unsigned, local))
+        !emit_debug_home(file, debug, function, variable->name, variable->type, variable->is_unsigned,
+                         location, variable->linear_memory))
       return false;
   }
   return true;
@@ -331,7 +338,7 @@ static bool emit_ranged_variables(FILE *file, DebugEmission *debug, uint32_t add
   for (size_t i = 0; i < function->debug_variable_count; ++i) {
     const WasmDebugVariable *variable = &function->debug_variables[i];
     if (common_scope(function, variable->scope, keep) != variable->scope ||
-        variable_local_at(variable, address) == variable_local_at(variable, debug->previous_wasm_address))
+        variable_location_at(variable, address) == variable_location_at(variable, debug->previous_wasm_address))
       continue;
     if (variable->scope == 0)
       refresh_frame = true;

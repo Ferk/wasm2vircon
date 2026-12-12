@@ -729,13 +729,13 @@ enum {
   DW_TAG_parameter = 0x05, DW_TAG_lexical_block = 0x0b, DW_TAG_unit = 0x11,
   DW_TAG_base_type = 0x24, DW_TAG_function = 0x2e, DW_TAG_variable = 0x34,
   DW_AT_location = 0x02, DW_AT_name = 0x03, DW_AT_size = 0x0b, DW_AT_low_pc = 0x11,
-  DW_AT_high_pc = 0x12, DW_AT_start_scope = 0x2c, DW_AT_encoding = 0x3e, DW_AT_type = 0x49,
+  DW_AT_high_pc = 0x12, DW_AT_start_scope = 0x2c, DW_AT_encoding = 0x3e, DW_AT_frame_base = 0x40, DW_AT_type = 0x49,
   DW_AT_ranges = 0x55,
   DW_FORM_addr = 0x01, DW_FORM_data2 = 0x05, DW_FORM_data4 = 0x06, DW_FORM_data8 = 0x07,
   DW_FORM_string = 0x08, DW_FORM_data1 = 0x0b, DW_FORM_flag = 0x0c, DW_FORM_sdata = 0x0d,
   DW_FORM_strp = 0x0e, DW_FORM_udata = 0x0f, DW_FORM_ref4 = 0x13, DW_FORM_sec_offset = 0x17,
   DW_FORM_exprloc = 0x18, DW_FORM_flag_present = 0x19,
-  DW_OP_WASM_location = 0xed, DW_OP_stack_value = 0x9f,
+  DW_OP_fbreg = 0x91, DW_OP_WASM_location = 0xed, DW_OP_stack_value = 0x9f,
   DW_ATE_float = 4, DW_ATE_signed = 5, DW_ATE_unsigned = 7
 };
 
@@ -748,7 +748,7 @@ typedef struct DwarfVariableDie {
   uint32_t tag, low, high, type, encoding, size;
   bool children, has_low, has_high, absolute_high, has_type;
   const char *name;
-  WasmDwarfSection location;
+  WasmDwarfSection location, frame_base;
   uint32_t loc_offset;
   bool has_loc_offset, has_start_scope;
   uint32_t ranges_offset;
@@ -865,6 +865,10 @@ static bool read_variable_die(Reader *data, Reader abbrev, WasmDwarfSection stri
         break;
       case DW_AT_encoding: die->encoding = v.number; break;
       case DW_AT_size: die->size = v.number; break;
+      case DW_AT_frame_base:
+        if (form == DW_FORM_exprloc)
+          die->frame_base = v.bytes;
+        break;
       case DW_AT_location:
         die->location = form == DW_FORM_exprloc ? v.bytes : (WasmDwarfSection){0};
         die->has_loc_offset = form == DW_FORM_sec_offset;
@@ -877,16 +881,27 @@ static bool read_variable_die(Reader *data, Reader abbrev, WasmDwarfSection stri
   return false;
 }
 
-static bool visit_variable_location(WasmDwarfSection location, const WasmDwarfVariable *variable, WasmCodeSpan range,
-                                     WasmDwarfVariableVisitor visit, void *context) {
+static bool read_wasm_local_location(WasmDwarfSection location, uint32_t *local) {
   Reader expr = {location.bytes, location.size, 0};
   uint8_t opcode, storage, end;
+  return read_u8(&expr, &opcode) && opcode == DW_OP_WASM_location &&
+         read_u8(&expr, &storage) && storage == 0 && read_uleb32(&expr, local) &&
+         read_u8(&expr, &end) && end == DW_OP_stack_value && expr.offset == expr.size;
+}
+
+static bool visit_variable_location(WasmDwarfSection location, const WasmDwarfVariable *variable, WasmCodeSpan range,
+                                     WasmDwarfVariableVisitor visit, void *context) {
   uint32_t local;
-  if (!read_u8(&expr, &opcode) || opcode != DW_OP_WASM_location ||
-      !read_u8(&expr, &storage) || storage != 0 || !read_uleb32(&expr, &local) ||
-      !read_u8(&expr, &end) || end != DW_OP_stack_value || expr.offset != expr.size)
-    return true;
-  return visit(context, variable, range, local);
+  if (read_wasm_local_location(location, &local))
+    return visit(context, variable, range, local, NULL);
+  if (variable->inline_location && variable->frame_local != UINT32_MAX) {
+    Reader expr = {location.bytes, location.size, 0};
+    uint8_t opcode;
+    int32_t offset;
+    if (read_u8(&expr, &opcode) && opcode == DW_OP_fbreg && read_sleb32(&expr, &offset) && expr.offset == expr.size)
+      return visit(context, variable, range, variable->frame_local, &offset);
+  }
+  return true;
 }
 
 /* PC pairs have the same encoding in DWARF v4 range and location lists. */
@@ -1055,6 +1070,7 @@ static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t u
   size_t depth = 0, function_depth = SIZE_MAX;
   size_t first_die = unit.offset;
   uint32_t base = 0;
+  uint32_t frame_local = UINT32_MAX;
   WasmCodeSpan body = {0};
   WasmDwarfScope *scopes = NULL;
   size_t scope_count = 0, capacity = 0;
@@ -1081,8 +1097,11 @@ static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t u
     }
     if (die.tag == DW_TAG_function && die.children && depth == 1) {
       body = die_code_span(&die);
-      if (body.end != 0)
+      if (body.end != 0) {
         function_depth = depth;
+        if (!read_wasm_local_location(die.frame_base, &frame_local))
+          frame_local = UINT32_MAX;
+      }
     }
     bool in_scope = function_depth != SIZE_MAX && depth == function_depth + 1 + scope_count;
     if (in_scope && die.tag == DW_TAG_lexical_block && die.children) {
@@ -1126,6 +1145,7 @@ static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t u
         WasmDwarfVariable variable = {
             .body = body, .die_offset = die_offset, .name = die.name, .kind = kind,
             .is_parameter = is_parameter, .scopes = scopes, .scope_count = scope_count,
+            .frame_local = frame_local, .inline_location = !die.has_loc_offset,
         };
         if (!visit_variable_locations(info->debug_loc, &die, base, &variable, visit, context)) {
           success = false;
