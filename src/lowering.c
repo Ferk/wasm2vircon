@@ -156,6 +156,11 @@ typedef struct FloatRange {
   bool has_lower, has_upper, excludes_nan, lower_open, upper_open;
   double lower, upper;
 } FloatRange;
+typedef struct SaturationClamp {
+  const WasmExpr *select, *conversion;
+  uint64_t writes;
+  bool live;
+} SaturationClamp;
 /* Per-function lowering state, including structured targets and temp slots. */
 typedef struct Context {
   const ValidatedModule *validated;
@@ -164,6 +169,8 @@ typedef struct Context {
   Diagnostics *diagnostics;
   bool optimization_remarks, disable_loop_versioning, emit_debug, track_loop_homes;
   size_t direct_conditions, safe_conversions;
+  SaturationClamp *saturation_clamps;
+  size_t saturation_clamp_count;
   Target *targets;
   size_t target_count, target_capacity;
   JumpTable *jump_tables;
@@ -6002,6 +6009,9 @@ static bool lower_expression_impl(Context *context, const WasmExpr *expression, 
       return lower_i64_binary(context, expression, value);
     return lower_binary(context, expression, value);
   case WASM_EXPR_SELECT:
+    for (size_t i = 0; i < context->saturation_clamp_count; ++i)
+      if (context->saturation_clamps[i].select == expression)
+        return lower_expression(context, context->saturation_clamps[i].conversion, value);
     /* Children retain Wasm's evaluation order: first, second, condition. */
     if (!lower_expression(context, expression->children[0], &left) || !materialize_value(context, &left) ||
         !lower_expression(context, expression->children[1], &right) || !materialize_borrowed(context, &right) ||
@@ -6269,6 +6279,200 @@ static size_t expression_count_kind(const WasmExpr *expression, WasmExprKind kin
   return count;
 }
 
+static bool is_local_get(const WasmExpr *expression, uint32_t local) {
+  return expression->kind == WASM_EXPR_LOCAL_GET && expression->index == local;
+}
+
+static bool is_i32_const(const WasmExpr *expression, int32_t value) {
+  return expression->kind == WASM_EXPR_I32_CONST && expression->i32_value == value;
+}
+
+static bool is_f32_bound(const WasmExpr *expression, WasmBinaryOp op, uint32_t local, float bound) {
+  return expression->kind == WASM_EXPR_BINARY && expression->binary_op == op &&
+         is_local_get(expression->children[0], local) &&
+         expression->children[1]->kind == WASM_EXPR_F32_CONST &&
+         expression->children[1]->f32_value == bound;
+}
+
+/* LLVM can wrap an already saturating conversion in four eager selects.
+ * The outer select picks the fallback below INT32_MIN. The inner select
+ * picks it above the largest in-range f32 or for NaN. The fallback itself
+ * is INT32_MIN, INT32_MAX or zero, exactly as in the conversion. */
+static const WasmExpr *match_saturation_clamp(const WasmExpr *outer, uint32_t scratch[2]) {
+  if (outer->kind != WASM_EXPR_SELECT || outer->children[0]->kind != WASM_EXPR_SELECT)
+    return NULL;
+  const WasmExpr *inner = outer->children[0];
+  const WasmExpr *conversion = inner->children[0];
+  const WasmExpr *fallback = inner->children[1];
+  if (conversion->kind != WASM_EXPR_UNARY || conversion->unary_op != WASM_UNARY_TRUNC_SAT_F32_TO_I32 ||
+      fallback->kind != WASM_EXPR_LOCAL_SET || !fallback->is_tee ||
+      !is_local_get(outer->children[1], fallback->index))
+    return NULL;
+  const WasmExpr *input = conversion->children[0];
+  const WasmExpr *nan_select = fallback->children[0];
+  if (input->kind != WASM_EXPR_LOCAL_SET || !input->is_tee ||
+      !is_f32_bound(inner->children[2], WASM_BINARY_F32_LE, input->index, 2147483520.0f) ||
+      nan_select->kind != WASM_EXPR_SELECT || !is_i32_const(nan_select->children[1], 0))
+    return NULL;
+  const WasmExpr *ordered = nan_select->children[2];
+  const WasmExpr *limit = nan_select->children[0];
+  if (ordered->kind != WASM_EXPR_BINARY || ordered->binary_op != WASM_BINARY_F32_EQ ||
+      !is_local_get(ordered->children[0], input->index) || !is_local_get(ordered->children[1], input->index) ||
+      limit->kind != WASM_EXPR_SELECT || !is_i32_const(limit->children[0], INT32_MAX) ||
+      !is_i32_const(limit->children[1], INT32_MIN))
+    return NULL;
+  const WasmExpr *in_range = limit->children[2];
+  if (in_range->kind != WASM_EXPR_LOCAL_SET || !in_range->is_tee || in_range->index == fallback->index ||
+      !is_local_get(outer->children[2], in_range->index) ||
+      !is_f32_bound(in_range->children[0], WASM_BINARY_F32_GE, input->index, -2147483648.0f))
+    return NULL;
+  scratch[0] = fallback->index;
+  scratch[1] = in_range->index;
+  return conversion;
+}
+
+/* Track only the locals written by candidate clamps. A function with more
+ * than 64 distinct scratch locals simply leaves excess candidates alone. */
+typedef struct ClampAnalysis {
+  Context *context;
+  uint64_t *local_masks;
+  unsigned mask_count;
+  size_t capacity, remaining;
+} ClampAnalysis;
+
+typedef struct ClampTarget {
+  const struct ClampTarget *outer;
+  const char *name;
+  uint64_t live;
+} ClampTarget;
+
+static bool collect_saturation_clamps(ClampAnalysis *analysis, const WasmExpr *expression) {
+  Context *context = analysis->context;
+  uint32_t scratch[2];
+  const WasmExpr *conversion = match_saturation_clamp(expression, scratch);
+  ++analysis->remaining;
+  if (conversion != NULL) {
+    uint64_t writes = 0;
+    for (size_t i = 0; i < 2; ++i) {
+      uint64_t *mask = &analysis->local_masks[scratch[i]];
+      if (*mask == 0 && analysis->mask_count < 64)
+        *mask = UINT64_C(1) << analysis->mask_count++;
+      writes |= *mask;
+    }
+    if (analysis->local_masks[scratch[0]] != 0 && analysis->local_masks[scratch[1]] != 0) {
+      if (context->saturation_clamp_count == analysis->capacity) {
+        size_t capacity = analysis->capacity == 0 ? 8 : analysis->capacity * 2;
+        SaturationClamp *clamps = realloc(context->saturation_clamps, capacity * sizeof(*clamps));
+        if (clamps == NULL)
+          return false;
+        context->saturation_clamps = clamps;
+        analysis->capacity = capacity;
+      }
+      context->saturation_clamps[context->saturation_clamp_count++] =
+          (SaturationClamp){.select = expression, .conversion = conversion, .writes = writes};
+    }
+  }
+  for (size_t i = 0; i < expression->child_count; ++i)
+    if (!collect_saturation_clamps(analysis, expression->children[i]))
+      return false;
+  return true;
+}
+
+static uint64_t clamp_target_liveness(const ClampTarget *target, const char *name) {
+  for (; target != NULL; target = target->outer)
+    if (target->name != NULL && strcmp(target->name, name) == 0)
+      return target->live;
+  return UINT64_MAX;
+}
+
+/* Walk backward in Wasm evaluation order. A block label carries liveness
+ * after its block. A loop label carries the fixed point at its header. */
+static uint64_t analyze_clamp_liveness(ClampAnalysis *analysis, const WasmExpr *expression,
+                                      const ClampTarget *targets, uint64_t live) {
+  if (analysis->remaining == 0)
+    return UINT64_MAX;
+  --analysis->remaining;
+  ClampTarget target = {.outer = targets, .name = expression->name, .live = live};
+  switch (expression->kind) {
+  case WASM_EXPR_LOCAL_GET:
+    return live | analysis->local_masks[expression->index];
+  case WASM_EXPR_LOCAL_SET:
+    live &= ~analysis->local_masks[expression->index];
+    break;
+  case WASM_EXPR_SELECT:
+    for (size_t i = 0; i < analysis->context->saturation_clamp_count; ++i) {
+      SaturationClamp *clamp = &analysis->context->saturation_clamps[i];
+      if (clamp->select == expression) {
+        clamp->live |= (live & clamp->writes) != 0;
+        break;
+      }
+    }
+    break;
+  case WASM_EXPR_IF: {
+    uint64_t then_live = analyze_clamp_liveness(analysis, expression->children[1], targets, live);
+    uint64_t else_live = expression->child_count == 3
+                             ? analyze_clamp_liveness(analysis, expression->children[2], targets, live)
+                             : live;
+    return analyze_clamp_liveness(analysis, expression->children[0], targets, then_live | else_live);
+  }
+  case WASM_EXPR_BLOCK:
+    targets = &target;
+    break;
+  case WASM_EXPR_LOOP: {
+    uint64_t header;
+    target.live = 0;
+    while ((header = analyze_clamp_liveness(analysis, expression->children[0], &target, live)) != target.live)
+      target.live = header;
+    return header;
+  }
+  case WASM_EXPR_BR_IF:
+    live |= clamp_target_liveness(targets, expression->name);
+    break;
+  case WASM_EXPR_BR:
+    live = clamp_target_liveness(targets, expression->name);
+    break;
+  case WASM_EXPR_BR_TABLE:
+    live = clamp_target_liveness(targets, expression->name);
+    for (size_t i = 0; i < expression->branch_target_count; ++i)
+      live |= clamp_target_liveness(targets, expression->branch_targets[i]);
+    break;
+  case WASM_EXPR_RETURN:
+  case WASM_EXPR_UNREACHABLE:
+    live = 0;
+    break;
+  default:
+    break;
+  }
+  for (size_t i = expression->child_count; i-- > 0;)
+    live = analyze_clamp_liveness(analysis, expression->children[i], targets, live);
+  return live;
+}
+
+static bool plan_saturation_clamps(Context *context) {
+  ClampAnalysis analysis = {.context = context};
+  analysis.local_masks = calloc(context->local_alignment_count, sizeof(*analysis.local_masks));
+  if (analysis.local_masks == NULL)
+    return false;
+  bool success = collect_saturation_clamps(&analysis, context->function->body);
+  if (success && context->saturation_clamp_count != 0) {
+    /* Bound repeated walks of deeply nested loops. Exhaustion leaves the
+     * function unmodified, including candidates visited before the limit. */
+    analysis.remaining = analysis.remaining > SIZE_MAX / 8 ? SIZE_MAX : analysis.remaining * 8;
+    analyze_clamp_liveness(&analysis, context->function->body, NULL, 0);
+    size_t kept = 0;
+    if (analysis.remaining != 0)
+      for (size_t i = 0; i < context->saturation_clamp_count; ++i)
+        if (!context->saturation_clamps[i].live)
+          context->saturation_clamps[kept++] = context->saturation_clamps[i];
+    context->saturation_clamp_count = kept;
+    if (context->optimization_remarks && kept != 0)
+      diagnostics_note(context->diagnostics, "optimization: function '%s': redundant saturation clamps folded=%zu",
+          context->function->diagnostic_name != NULL ? context->function->diagnostic_name : context->function->name, kept);
+  }
+  free(analysis.local_masks);
+  return success;
+}
+
 /* Emits one reachable Wasm function and its compiler-defined frame. */
 static bool lower_function(const ValidatedModule *validated, const WasmFunction *function, VirconIrProgram *program,
                            Diagnostics *diagnostics, uint32_t memory_bytes, bool memory_can_grow,
@@ -6299,6 +6503,9 @@ static bool lower_function(const ValidatedModule *validated, const WasmFunction 
         expression_count_kind(function->body, WASM_EXPR_LOOP), expression_count_kind(function->body, WASM_EXPR_IF),
         expression_count_kind(function->body, WASM_EXPR_LOAD), expression_count_kind(function->body, WASM_EXPR_STORE));
   if (!initialize_local_alignments(&context))
+    goto done;
+  if (!program->native_stack_observable && !(context.emit_debug && options->stable_debug_locals) &&
+      context.local_alignment_count >= 3 && !plan_saturation_clamps(&context))
     goto done;
   context.float_ranges = calloc(context.local_alignment_count == 0 ? 1 : context.local_alignment_count,
                                  sizeof(FloatRange));
@@ -6433,6 +6640,7 @@ done:
   dispose_targets(&context);
   dispose_jump_tables(&context);
   free(context.float_ranges);
+  free(context.saturation_clamps);
   free(context.local_alignments);
   free(context.local_address_bases);
   free(context.local_address_offsets);
