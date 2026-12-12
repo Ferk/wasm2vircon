@@ -36,7 +36,8 @@ foreach(path IN ITEMS "${BINDIR}/${BINARY_NAME}" "${MANDIR}/man1/wasm2vircon.1"
 endforeach()
 execute_process(COMMAND "${prefix}/${BINDIR}/${BINARY_NAME}" --version
   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
-if(NOT status EQUAL 0 OR NOT output STREQUAL "wasm2vircon ${EXPECTED_VERSION}\n" OR NOT error STREQUAL "")
+string(REGEX REPLACE "[+][0-9a-f]+\n$" "\n" release "${output}")
+if(NOT status EQUAL 0 OR NOT release STREQUAL "wasm2vircon ${EXPECTED_VERSION}\n" OR NOT error STREQUAL "")
   message(FATAL_ERROR "installed executable failed: ${output}${error}")
 endif()
 file(READ "${prefix}/${MANDIR}/man1/wasm2vircon.1" manual)

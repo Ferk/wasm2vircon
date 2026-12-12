@@ -1,6 +1,6 @@
 .TH WASM2VIRCON 1 "" "wasm2vircon @PROJECT_VERSION@" "User Commands"
 .SH NAME
-wasm2vircon \- translate restricted WebAssembly into Vircon32 assembly
+wasm2vircon \- translate freestanding WebAssembly modules into Vircon32 assembly
 .SH SYNOPSIS
 .B wasm2vircon
 .I input.wasm
@@ -17,10 +17,15 @@ wasm2vircon \- translate restricted WebAssembly into Vircon32 assembly
 .RB --help | --version
 .SH DESCRIPTION
 .B wasm2vircon
-translates a freestanding wasm32 module in the supported VirconWasm v1.14
-profile into assembly for the Vircon32 fantasy console.
-It accepts compatible output from C, C++, Zig, Rust, TinyGo and AssemblyScript
-toolchains; it is not a general WebAssembly runtime or a C standard library.
+reads a .wasm file and translates the code reachable from the selected exported
+entry point into assembly for the Vircon32 fantasy console.
+Supported Vircon32 imports give programs access to graphics, audio, and
+gamepad input. The compiler accepts compatible wasm32 output from toolchains
+such as C, C++, Zig, Rust, TinyGo, and AssemblyScript.
+.PP
+Use
+.B \-\-validate-only
+to check whether a module can be translated before generating assembly.
 .PP
 The default entry export is
 .BR main .
@@ -32,17 +37,6 @@ or appending that extension when none exists.
 An explicit output path overrides this default.
 The default path is rejected if it would overwrite the input itself.
 Existing output files are replaced.
-.PP
-The compiler runs its Binaryen input passes in process; an external
-.B wasm-opt
-executable is not required.
-Assembly is the final output of this command: use
-.BR assemble (1)
-or
-.BR v32as (1)
-to make a VBIN, then
-.BR packrom (1)
-to package a cartridge.
 .SH OPTIONS
 Options may appear before or after the input filename.
 Long options with a value accept either a space or an equals sign.
@@ -66,7 +60,8 @@ Enable or disable V32DBG source records in assembly and IR dumps.
 The last flag wins. Debug emission defaults to off and is independent of
 optimization. Available DWARF line information provides function entry anchors
 and statement locations when instruction offsets can be verified.
-Use v32as \-g to generate the simulator's debug sidecar.
+A compatible assembler can use these records to generate a simulator debug
+sidecar.
 Supported named Wasm parameters and unoptimized scalar locals also produce
 variable records for the simulator.
 These flags require translation mode.
@@ -213,7 +208,8 @@ translation mode.
 Print grouped option help and examples, then exit successfully.
 .TP
 .B -V, --version
-Print the compiler version, then exit successfully.
+Print the compiler release number with the abbreviated Git commit when
+available, then exit successfully.
 .SH EXAMPLES
 Translate using the default entry and output path:
 .PP
@@ -221,11 +217,10 @@ Translate using the default entry and output path:
   wasm2vircon game.wasm
 .fi
 .PP
-Translate a frontend's vircon_main export and assemble it:
+Translate a frontend's vircon_main export to a specific assembly file:
 .PP
 .nf
   wasm2vircon game.wasm -e vircon_main -o game.asm
-  v32as game.asm -o game.vbin
 .fi
 .PP
 Validate without producing assembly:
@@ -266,8 +261,3 @@ can be changed through CMake's GNUInstallDirs settings.
 The installed docs/v32-wasm-reference.md describes supported instructions,
 memory layout, calling conventions and unsupported features.
 The docs/v32-c-api.md file documents the header-only C API.
-.SH SEE ALSO
-.BR assemble (1),
-.BR v32as (1),
-.BR v32opt (1),
-.BR packrom (1)

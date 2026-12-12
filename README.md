@@ -161,12 +161,6 @@ The standard `CMAKE_INSTALL_BINDIR`, `CMAKE_INSTALL_MANDIR` and
 staged packaging on Unix. The build does not modify PATH or install Binaryen's
 shared library; a dynamic build needs that dependency available at runtime.
 
-The manual is generated from [its source template](man/wasm2vircon.1.in) during
-configuration, using the same project version as `--version`. No manpage
-generator or formatter is required to build or install it. Before installing,
-view it with `man -l build/man/wasm2vircon.1`; the `manpage` build target is
-also available.
-
 ### Command-line interface
 
 `wasm2vircon --help` groups every option and includes examples. Existing

@@ -1,9 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(wasm2vircon VERSION 0.1.0 LANGUAGES C)
+project(wasm2vircon VERSION 0.2 LANGUAGES C)
 
 include(GNUInstallDirs)
-configure_file(cmake/wasm2vircon_version.h.in generated/wasm2vircon_version.h @ONLY)
+find_package(Git QUIET)
+set(version_header "${CMAKE_CURRENT_BINARY_DIR}/generated/wasm2vircon_version.h")
+# Refresh the revision on ordinary rebuilds, including after a Git checkout.
+add_custom_target(wasm2vircon-version
+  COMMAND "${CMAKE_COMMAND}" "-DPROJECT_VERSION=${PROJECT_VERSION}"
+    "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}" "-DVERSION_HEADER=${version_header}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate-version.cmake"
+  BYPRODUCTS "${version_header}"
+  VERBATIM)
 configure_file(man/wasm2vircon.1.in man/wasm2vircon.1 @ONLY)
 add_custom_target(manpage DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/man/wasm2vircon.1")
 
@@ -166,6 +174,7 @@ add_executable(wasm2vircon
 
 target_compile_features(wasm2vircon PRIVATE c_std_11)
 wasm2vircon_enable_warnings(wasm2vircon)
+add_dependencies(wasm2vircon wasm2vircon-version)
 target_include_directories(wasm2vircon PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(WASM2VIRCON_BINARYEN_INCLUDE_DIR)
   target_include_directories(wasm2vircon PRIVATE "${WASM2VIRCON_BINARYEN_INCLUDE_DIR}")
