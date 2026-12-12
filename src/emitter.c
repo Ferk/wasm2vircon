@@ -123,6 +123,7 @@ typedef struct DebugEmission {
   const char *function;
   const VirconIrNode *location;
   bool variable_scope;
+  const WasmFunction *frame;
   const WasmFunction *ranged_frame;
   uint32_t previous_wasm_address;
   size_t lexical_scope;
@@ -158,17 +159,27 @@ static bool open_frame_scope(FILE *file, DebugEmission *debug) {
 }
 
 static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction *function,
-                            const char *name, WasmValueType type, bool is_unsigned, int64_t local) {
+                            const char *name, WasmValueType type, bool is_unsigned, int64_t local, int reg) {
   if (!open_frame_scope(file, debug))
     return false;
   const char *type_name = type == WASM_VALUE_F32 ? "float" : is_unsigned ? "uint" : "int";
   if (local == DEBUG_UNAVAILABLE)
     return fprintf(file, ";@var %s loc=- type=%s optimized-out\n", name, type_name) >= 0;
+  if (reg >= 0)
+    return fprintf(file, ";@var %s loc=R%d type=%s\n", name, reg, type_name) >= 0;
   return fprintf(file, ";@var %s loc=BP%+d type=%s\n", name,
                  vircon_frame_slot(function, (uint32_t)local), type_name) >= 0;
 }
 
-static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFunction *function, bool include_locals) {
+static const VirconIrDebugHome *debug_home_for_slot(const VirconIrNode *node, int slot) {
+  for (size_t i = 0; i < node->debug_home_count; ++i)
+    if (node->debug_homes[i].slot == slot)
+      return &node->debug_homes[i];
+  return NULL;
+}
+
+static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFunction *function, bool include_locals,
+                                 const VirconIrNode *node, bool changes_only) {
   if (function->debug_locals == NULL)
     return true;
   size_t count = function->param_count + (include_locals ? function->local_count : 0);
@@ -178,6 +189,10 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
     if (local->name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32) ||
         count_scope_variables(function, 0, local->name) == 1)
       continue;
+    const VirconIrDebugHome *home = node != NULL && i >= function->param_count && node->debug_home_count != 0
+        ? debug_home_for_slot(node, vircon_frame_slot(function, (uint32_t)i)) : NULL;
+    if (changes_only && home == NULL)
+      continue;
     bool ambiguous = false;
     for (size_t other = 0; other < count; ++other)
       if (other != i && function->debug_locals[other].name != NULL &&
@@ -185,7 +200,9 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
         ambiguous = true;
         break;
       }
-    if (!ambiguous && !emit_debug_home(file, debug, function, local->name, type, local->is_unsigned, (uint32_t)i))
+    int reg = home != NULL ? home->reg : -1;
+    int64_t index = home != NULL && reg < 0 ? DEBUG_UNAVAILABLE : (int64_t)i;
+    if (!ambiguous && !emit_debug_home(file, debug, function, local->name, type, local->is_unsigned, index, reg))
       return false;
   }
   return true;
@@ -241,7 +258,7 @@ static bool emit_scope_variables(FILE *file, DebugEmission *debug, size_t scope,
     int64_t local = variable_local_at(variable, address);
     if (variable->scope == scope && local != DEBUG_HIDDEN &&
         count_scope_variables(function, scope, variable->name) == 1 &&
-        !emit_debug_home(file, debug, function, variable->name, variable->type, variable->is_unsigned, local))
+        !emit_debug_home(file, debug, function, variable->name, variable->type, variable->is_unsigned, local, -1))
       return false;
   }
   return true;
@@ -280,7 +297,7 @@ static bool emit_ranged_variables(FILE *file, DebugEmission *debug, uint32_t add
     if (debug->variable_scope && fputs(";@scope }\n", file) < 0)
       return false;
     debug->variable_scope = false;
-    if (!emit_debug_variables(file, debug, function, true) || !emit_scope_variables(file, debug, 0, address))
+    if (!emit_debug_variables(file, debug, function, true, NULL, false) || !emit_scope_variables(file, debug, 0, address))
       return false;
   }
   while (debug->lexical_scope != next) {
@@ -359,6 +376,7 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
     if (!close_lexical_scopes(file, debug, 0) || (debug->variable_scope && fputs(";@scope }\n", file) < 0))
       return false;
     debug->variable_scope = false;
+    debug->frame = NULL;
     debug->ranged_frame = NULL;
   }
   if (debug->ranged_frame != NULL && node->kind == VIRCON_IR_NODE_INSTRUCTION &&
@@ -367,10 +385,14 @@ static bool emit_debug_node(FILE *file, const VirconIrNode *node, DebugEmission 
     if (!emit_ranged_variables(file, debug, node->debug_wasm_address))
       return false;
   }
+  if (node->debug_frame == NULL && node->debug_home_count != 0 && debug->frame != NULL &&
+      !emit_debug_variables(file, debug, debug->frame, true, node, true))
+    return false;
   if (!emit_node(file, node))
     return false;
   if (node->debug_frame != NULL) {
-    if (!emit_debug_variables(file, debug, node->debug_frame, node->debug_frame_locals))
+    debug->frame = node->debug_frame;
+    if (!emit_debug_variables(file, debug, node->debug_frame, node->debug_frame_locals, node, false))
       return false;
     if (node->debug_frame_locals && node->debug_frame->debug_variable_count != 0)
       debug->ranged_frame = node->debug_frame;

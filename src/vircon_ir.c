@@ -48,6 +48,7 @@ static void dispose_node(VirconIrNode *node) {
   size_t index;
   free(node->name);
   free(node->comment);
+  free(node->debug_homes);
   for (index = 0; index < node->operand_count; ++index)
     free(node->operands[index].symbol);
   memset(node, 0, sizeof(*node));
@@ -906,6 +907,18 @@ bool vircon_ir_check(const VirconIrProgram *program, const char *stage, Diagnost
       debug_function_open = true;
     if (node->debug_function_end)
       debug_function_open = false;
+    if ((node->debug_homes == NULL) != (node->debug_home_count == 0) ||
+        (node->debug_home_count != 0 && (!debug_function_open || node->kind != VIRCON_IR_NODE_INSTRUCTION))) {
+      problem = "invalid debug home metadata";
+      goto invalid;
+    }
+    for (size_t i = 0; i < node->debug_home_count; ++i) {
+      const VirconIrDebugHome *home = &node->debug_homes[i];
+      if (home->slot >= 0 || home->reg < -1 || home->reg > VIRCON_IR_REGISTER_R13) {
+        problem = "invalid debug home location";
+        goto invalid;
+      }
+    }
     if (node->kind == VIRCON_IR_NODE_LABEL)
       continue;
     if (node->kind == VIRCON_IR_NODE_POINTER) {
@@ -1509,6 +1522,69 @@ static void register_use_def_with_callees(const VirconIrProgram *program, const 
   *definition = callee->writes | sp;
 }
 
+/* Publish only local words colored by this frame. Liveness is for the
+ * original frame word, so a reused physical register is never reported
+ * after its source value dies. */
+static void record_scalar_debug_homes(VirconIrProgram *program, size_t first, size_t end,
+                                      const int32_t *slots, const int *colors, size_t slot_count,
+                                      uint64_t *live_ins, uint64_t *live_outs, size_t words) {
+  size_t anchor = first;
+  uint32_t local_words = 0;
+  for (; anchor < end; ++anchor) {
+    const VirconIrNode *node = &program->nodes[anchor];
+    if (node->frame_reservation)
+      local_words = node->frame_local_words;
+    if (node->debug_frame != NULL)
+      break;
+  }
+  if (anchor == end || local_words == 0 || !program->nodes[anchor].debug_frame_locals)
+    return;
+
+  size_t candidates[FRAME_LIVENESS_SLOT_LIMIT], candidate_count = 0;
+  for (size_t i = 0; i < slot_count; ++i)
+    if (colors[i] >= 0 && slots[i] < 0 && -(int64_t)slots[i] <= local_words)
+      candidates[candidate_count++] = i;
+  if (candidate_count == 0)
+    return;
+
+  FrameLivenessSet previous = {0};
+  for (size_t i = anchor; i < end; ++i) {
+    VirconIrNode *node = &program->nodes[i];
+    if (node->kind != VIRCON_IR_NODE_INSTRUCTION)
+      continue;
+    if (node->opcode == VIRCON_IR_OPCODE_POP && node->operands[0].kind == VIRCON_IR_OPERAND_REGISTER &&
+        node->operands[0].reg == VIRCON_IR_REGISTER_BP)
+      return;
+    uint64_t *liveness = i == anchor ? live_outs : live_ins;
+    FrameLivenessSet current = {.words = liveness + (i - first) * words};
+    VirconIrDebugHome changes[FRAME_LIVENESS_SLOT_LIMIT];
+    size_t change_count = 0;
+    for (size_t c = 0; c < candidate_count; ++c) {
+      size_t slot = candidates[c];
+      bool live = frame_liveness_contains(current, slot);
+      if (previous.words == NULL || live != frame_liveness_contains(previous, slot))
+        changes[change_count++] = (VirconIrDebugHome){slots[slot], live ? colors[slot] : -1};
+    }
+    previous = current;
+    if (change_count == 0)
+      continue;
+    node->debug_homes = malloc(change_count * sizeof(*node->debug_homes));
+    if (node->debug_homes == NULL) {
+      /* Allocation can still proceed. Withdraw the local records as a group
+       * so a partially recorded timeline cannot claim a stale frame word. */
+      for (size_t j = anchor; j < i; ++j) {
+        free(program->nodes[j].debug_homes);
+        program->nodes[j].debug_homes = NULL;
+        program->nodes[j].debug_home_count = 0;
+      }
+      program->nodes[anchor].debug_frame_locals = false;
+      return;
+    }
+    memcpy(node->debug_homes, changes, change_count * sizeof(*changes));
+    node->debug_home_count = change_count;
+  }
+}
+
 /* Allocate one native frame. A frame word is a mutable virtual scalar, not an
  * SSA definition: all reaching assignments use the same allocated register.
  * Stack words left uncolored are the spills, retaining their original loads
@@ -1681,6 +1757,7 @@ static size_t allocate_scalar_frame(VirconIrProgram *program, const IrCfg *cfg, 
           break;
         }
   }
+  record_scalar_debug_homes(program, first, end, slots, colors, slot_count, live_ins, live_outs, words);
   for (size_t i = first; i < end; ++i) {
     VirconIrNode *node = &program->nodes[i];
     for (size_t j = 0; j < node->operand_count; ++j) {

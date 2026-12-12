@@ -129,6 +129,16 @@ static bool inspect_ir(IrInspection *inspection, const VirconIrProgram *program,
     snapshot->nodes[i].debug_function_end = node->debug_function_end;
     snapshot->nodes[i].debug_frame = node->debug_frame;
     snapshot->nodes[i].debug_frame_locals = node->debug_frame_locals;
+    if (node->debug_home_count != 0) {
+      size_t size = node->debug_home_count * sizeof(*node->debug_homes);
+      snapshot->nodes[i].debug_homes = malloc(size);
+      if (snapshot->nodes[i].debug_homes == NULL) {
+        diagnostics_error(diagnostics, "out of memory retaining debug homes for the IR dump");
+        return false;
+      }
+      memcpy(snapshot->nodes[i].debug_homes, node->debug_homes, size);
+      snapshot->nodes[i].debug_home_count = node->debug_home_count;
+    }
   }
   return true;
 }
@@ -644,15 +654,22 @@ int main(int argc, char **argv) {
                      validate_only ? "validating" : "translating", input_path, entry_name, input_optimization_name);
   if (stats_format != STATS_NONE)
     stats.times_ms[0] = cpu_time_ms();
-  /* Local slots and ranged parameter homes require the baseline backend. */
+  /* The scalar allocator tracks its own named locals. Other rewriting
+   * passes still need their own location tracking before they can join it. */
   lowering_options.stable_debug_locals = true;
-  for (size_t pass = 0; pass < PASS_COUNT; ++pass)
-    if (passes[pass])
+  bool scalar_debug_locals = passes[PASS_SCALAR_ALLOCATION];
+  for (size_t pass = 0; pass < PASS_COUNT; ++pass) {
+    if (passes[pass]) {
       lowering_options.stable_debug_locals = false;
+      if (pass != PASS_SCALAR_ALLOCATION && pass != PASS_CALL_CLOBBERS && pass != PASS_SPILL_COMPACTION)
+        scalar_debug_locals = false;
+    }
+  }
   if (!wasm_module_load(input_path, entry_name, input_optimization, lowering_options.emit_debug,
                         lowering_options.stable_debug_locals, &module, &diagnostics)) {
     goto done;
   }
+  lowering_options.stable_debug_locals |= scalar_debug_locals;
   if (!wasm_module_legalize_linker_artifacts(&module, &diagnostics)) {
     goto done;
   }

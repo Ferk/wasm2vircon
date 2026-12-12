@@ -133,6 +133,11 @@ typedef struct VirconIrOperand {
   char *symbol;
 } VirconIrOperand;
 
+typedef struct VirconIrDebugHome {
+  int32_t slot;
+  int reg; /* A scalar allocation register, or -1 when the value is dead. */
+} VirconIrDebugHome;
+
 /* One structured instruction, label, or immutable pointer-data entry. */
 typedef struct VirconIrNode {
   VirconIrNodeKind kind;
@@ -149,6 +154,9 @@ typedef struct VirconIrNode {
   /* Borrowed metadata on the last prologue instruction. */
   const struct WasmFunction *debug_frame;
   bool debug_frame_locals;
+  /* Changes at this instruction, or after it when it opens debug_frame. */
+  VirconIrDebugHome *debug_homes;
+  size_t debug_home_count;
   /* Nonzero only for the compiler prologue SETS that zeros BP-relative locals. */
   uint32_t frame_zero_words;
   /* Emitted on a Wasm function's stack reservation. */
