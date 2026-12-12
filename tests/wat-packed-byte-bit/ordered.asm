@@ -1,0 +1,10 @@
+imul R4, -8
+isub R4, R3
+mov R1, [R2]
+shl R1, R4
+and R1, 1
+imul R4, -8
+isub R4, R3
+mov R1, [R2]
+shl R1, R4
+and R1, 1

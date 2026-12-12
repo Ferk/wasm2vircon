@@ -3342,6 +3342,47 @@ static bool effective_address(Context *context, Value pointer, uint32_t offset, 
     record_checked_address(context, pointer, offset, width);
   return success;
 }
+
+/* Bounds from the value-producing expression hold even if a child has side
+ * effects. This does not assume anything about local values or memarg hints. */
+static uint32_t unsigned_i32_maximum(const WasmExpr *expression) {
+  if (expression->kind == WASM_EXPR_I32_CONST)
+    return (uint32_t)expression->i32_value;
+  if (expression->kind == WASM_EXPR_LOCAL_SET && expression->is_tee)
+    return unsigned_i32_maximum(expression->children[0]);
+  if (expression->kind != WASM_EXPR_BINARY)
+    return UINT32_MAX;
+  const WasmExpr *left = expression->children[0], *right = expression->children[1];
+  if (expression->binary_op == WASM_BINARY_AND) {
+    uint32_t a = unsigned_i32_maximum(left), b = unsigned_i32_maximum(right);
+    return a < b ? a : b;
+  }
+  uint64_t upper;
+  if (expression->binary_op == WASM_BINARY_ADD) {
+    upper = (uint64_t)unsigned_i32_maximum(left) + unsigned_i32_maximum(right);
+  } else if (right->kind == WASM_EXPR_I32_CONST) {
+    unsigned shift = (uint32_t)right->i32_value & 31u;
+    if (expression->binary_op == WASM_BINARY_SHR_U)
+      return unsigned_i32_maximum(left) >> shift;
+    if (expression->binary_op != WASM_BINARY_SHL)
+      return UINT32_MAX;
+    upper = (uint64_t)unsigned_i32_maximum(left) << shift;
+  } else {
+    return UINT32_MAX;
+  }
+  return upper <= UINT32_MAX ? (uint32_t)upper : UINT32_MAX;
+}
+
+static bool effective_load_address(Context *context, const WasmExpr *load, Value pointer, bool materialize) {
+  uint64_t end = (uint64_t)unsigned_i32_maximum(load->children[0]) + load->offset + load->bytes;
+  /* Even growable memories have at least their initial size. Widen the
+   * memarg calculation so wrapping the pointer cannot bypass the check. */
+  if (!pointer.is_immediate && end <= context->memory_bytes)
+    return !materialize ||
+           (load_value(context, 2, pointer) && (load->offset == 0 || emit(context, "  iadd R2, 0x%08X", load->offset)));
+  return effective_address(context, pointer, load->offset, load->bytes, materialize);
+}
+
 /* Extracts one little-endian Wasm byte at the checked byte address in R2. */
 static bool load_byte_at_r2(Context *context, int result) {
   return emit(context, "  mov R3, R2") && emit(context, "  and R3, 3") && emit(context, "  imul R3, -8") &&
@@ -3646,7 +3687,7 @@ static bool lower_load(Context *context, const WasmExpr *expression, Value *valu
                                            has_cached_word_operand(context, pointer, expression->offset));
   result = pointer;
   if (!reserve_value_slot(context, &result) ||
-      !effective_address(context, pointer, expression->offset, expression->bytes, !cached_word_address))
+      !effective_load_address(context, expression, pointer, !cached_word_address))
     return false;
   result.has_address_identity = false;
   if (expression->bytes == 1) {
@@ -5121,7 +5162,70 @@ static bool is_cached_fast_loop_bound(const Context *context, const WasmExpr *ex
 
 /* Lowers one supported typed binary operation through the compiler value model,
  * retaining a right-hand integer constant as a target immediate when legal. */
+static const WasmExpr *other_i32_operand(const WasmExpr *expression, WasmBinaryOp op, int32_t constant) {
+  if (expression->kind != WASM_EXPR_BINARY || expression->binary_op != op)
+    return NULL;
+  for (size_t i = 0; i < 2; ++i)
+    if (expression->children[i]->kind == WASM_EXPR_I32_CONST && expression->children[i]->i32_value == constant)
+      return expression->children[1 - i];
+  return NULL;
+}
+
+/* Recognize the two common ways of extracting a bit from an unsigned byte.
+ * The lane comes from a masked local, so it can be read after checking the
+ * original byte address without introducing a trap or changing memory. */
+static const WasmExpr *packed_byte_bit_load(const WasmExpr *expression, const WasmExpr **lane) {
+  const WasmExpr *shift = other_i32_operand(expression, WASM_BINARY_AND, 1);
+  const WasmExpr *load;
+  if (shift != NULL && shift->kind == WASM_EXPR_BINARY && shift->binary_op == WASM_BINARY_SHR_U) {
+    load = shift->children[0];
+  } else {
+    const WasmExpr *test = other_i32_operand(expression, WASM_BINARY_NE, 0);
+    if (test == NULL || test->kind != WASM_EXPR_BINARY || test->binary_op != WASM_BINARY_AND)
+      return NULL;
+    /* A mask before the load could read the lane before the address
+     * expression updates that same local. Only match load-first order. */
+    load = test->children[0];
+    shift = test->children[1];
+    if (shift->kind != WASM_EXPR_BINARY || shift->binary_op != WASM_BINARY_SHL ||
+        shift->children[0]->kind != WASM_EXPR_I32_CONST || shift->children[0]->i32_value != 1)
+      return NULL;
+  }
+  if (load->kind != WASM_EXPR_LOAD || load->bytes != 1 || load->is_signed || load->value_type != WASM_VALUE_I32)
+    return NULL;
+  *lane = other_i32_operand(shift->children[1], WASM_BINARY_AND, 7);
+  return *lane != NULL && (*lane)->kind == WASM_EXPR_LOCAL_GET ? load : NULL;
+}
+
+static bool lower_packed_byte_bit(Context *context, const WasmExpr *load, const WasmExpr *lane, Value *value) {
+  Value bit = {0};
+  if (!lower_expression(context, load->children[0], value) || !value->present)
+    return false;
+  Value pointer = *value;
+  if (!reserve_value_slot(context, value) || !effective_load_address(context, load, pointer, true) ||
+      !lower_expression(context, lane, &bit) || !load_value(context, 3, bit) ||
+      !emit(context, "  and R3, 7") || !emit(context, "  mov R4, R2") || !emit(context, "  and R4, 3") ||
+      !emit(context, "  imul R4, -8") || !emit(context, "  isub R4, R3") ||
+      !emit(context, "  shl R2, -2") || !emit(context, "  iadd R2, %u", LINEAR_BASE))
+    return false;
+  /* Pages are word-aligned, so the checked byte's containing word is valid. */
+  const WasmExpr *previous = context->current_expression;
+  context->current_expression = load;
+  bool loaded = emit(context, "  mov R1, [R2]");
+  context->current_expression = previous;
+  if (!loaded || !emit(context, "  shl R1, R4") || !emit(context, "  and R1, 1"))
+    return false;
+  value->type = WASM_VALUE_I32;
+  value->has_address_identity = false;
+  if (retain_result_register(context, value, WASM_VALUE_I32))
+    return context->preferred_result_register == 1 || emit(context, "  mov R%d, R1", context->preferred_result_register);
+  return store_slot(context, value->slot, 1);
+}
+
 static bool lower_binary(Context *context, const WasmExpr *expression, Value *value) {
+  const WasmExpr *lane, *byte = packed_byte_bit_load(expression, &lane);
+  if (byte != NULL)
+    return lower_packed_byte_bit(context, byte, lane, value);
   Value left = {0}, left_source = {0}, right = {0};
   char normal[64], done[64];
   const char *immediate_opcode;
