@@ -191,13 +191,20 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
   return true;
 }
 
+static bool scope_contains_address(const WasmDebugScope *scope, uint32_t address) {
+  for (size_t i = 0; i < scope->range_count && scope->ranges[i].start <= address; ++i)
+    if (address < scope->ranges[i].end)
+      return true;
+  return false;
+}
+
 static size_t lexical_scope_at(const WasmFunction *function, uint32_t address) {
   size_t scope = 0;
   for (;;) {
     size_t child = 0;
     for (size_t i = 0; i < function->debug_scope_count; ++i) {
       const WasmDebugScope *block = &function->debug_scopes[i];
-      if (block->parent == scope && address >= block->start && address < block->end) {
+      if (block->parent == scope && scope_contains_address(block, address)) {
         if (child != 0)
           return scope; /* DWARF gives no unique child when siblings overlap. */
         child = i + 1;

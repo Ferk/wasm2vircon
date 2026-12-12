@@ -137,6 +137,58 @@ static int build_debug_line(Buffer *line, uint16_t version) {
   return 1;
 }
 
+/* Describe the worker in disjoint-scopes.wat. Its inner block covers the
+ * second and fourth calls. Encode the ranges in reverse order and give each
+ * a base-address entry so the gap cannot be inferred from table order. */
+static int append_disjoint_scopes(Buffer *module, int truncate_ranges) {
+  static const unsigned char abbrev[] = {
+      1, 0x11, 1, 0x11, 0x01, 0, 0,                         /* CU with low_pc */
+      2, 0x2e, 1, 0x11, 0x01, 0x12, 0x06, 0, 0,             /* subprogram with low/high_pc */
+      3, 0x05, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18, 0, 0, /* parameter */
+      4, 0x0b, 1, 0x55, 0x17, 0, 0,                         /* lexical block with ranges */
+      5, 0x34, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18, 0, 0, /* variable */
+      6, 0x24, 0, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0,             /* base type */
+      0,
+  };
+  static const unsigned char local0[] = {4, 0xed, 0, 0, 0x9f};
+  static const unsigned char local1[] = {4, 0xed, 0, 1, 0x9f};
+  Buffer info = {0}, ranges = {0};
+  size_t outer_type = 0, inner_type = 0;
+  const uint32_t worker_start = 11, worker_end = 48;
+  int success = append_u32(&info, 0) && append_u16(&info, 4) &&
+                append_u32(&info, 0) && append_u8(&info, 4) &&
+                append_u8(&info, 1) && append_u32(&info, worker_start) &&
+                append_u8(&info, 2) && append_u32(&info, worker_start) &&
+                append_u32(&info, worker_end - worker_start) &&
+                append_u8(&info, 3) && append_bytes(&info, "value", sizeof("value"));
+  outer_type = info.size;
+  success = success && append_u32(&info, 0) && append_bytes(&info, local0, sizeof(local0)) &&
+            append_u8(&info, 4) && append_u32(&info, 0) &&
+            append_u8(&info, 5) && append_bytes(&info, "value", sizeof("value"));
+  inner_type = info.size;
+  success = success && append_u32(&info, 0) && append_bytes(&info, local1, sizeof(local1)) &&
+            append_u8(&info, 0) && append_u8(&info, 0);
+  if (success) {
+    patch_u32(&info, outer_type, (uint32_t)info.size);
+    patch_u32(&info, inner_type, (uint32_t)info.size);
+    success = append_u8(&info, 6) && append_u8(&info, 4) && append_u8(&info, 5) && append_u8(&info, 0);
+  }
+  if (success) {
+    patch_u32(&info, 0, (uint32_t)(info.size - 4));
+    success = append_u32(&ranges, UINT32_MAX) && append_u32(&ranges, 33) &&
+              append_u32(&ranges, 0) && append_u32(&ranges, 7) &&
+              append_u32(&ranges, UINT32_MAX) && append_u32(&ranges, worker_start) &&
+              append_u32(&ranges, 8) && append_u32(&ranges, 15) &&
+              (truncate_ranges || (append_u32(&ranges, 0) && append_u32(&ranges, 0))) &&
+              append_custom_section(module, ".debug_info", info.bytes, info.size) &&
+              append_custom_section(module, ".debug_abbrev", abbrev, sizeof(abbrev)) &&
+              append_custom_section(module, ".debug_ranges", ranges.bytes, ranges.size);
+  }
+  free(ranges.bytes);
+  free(info.bytes);
+  return success;
+}
+
 /* Reads the complete base module into owned memory. */
 static int read_file(const char *path, Buffer *buffer) {
   FILE *file = fopen(path, "rb");
@@ -163,9 +215,16 @@ int main(int argc, char **argv) {
   FILE *output;
   int status = 1;
 
-  if ((argc != 3 && (argc != 4 || strcmp(argv[3], "unsupported-version") != 0)) ||
-      !read_file(argv[1], &module) || !build_debug_line(&line, argc == 4 ? 6 : 4) ||
-      !append_custom_section(&module, ".debug_info", debug_info, sizeof(debug_info)) ||
+  if (argc != 3 && argc != 4)
+    goto done;
+  const char *mode = argc == 4 ? argv[3] : "";
+  int unsupported = strcmp(mode, "unsupported-version") == 0;
+  int truncated = strcmp(mode, "truncated-ranges") == 0;
+  int disjoint = truncated || strcmp(mode, "disjoint-scopes") == 0;
+  if ((argc == 4 && !unsupported && !disjoint) ||
+      !read_file(argv[1], &module) || !build_debug_line(&line, unsupported ? 6 : 4) ||
+      !(disjoint ? append_disjoint_scopes(&module, truncated)
+                 : append_custom_section(&module, ".debug_info", debug_info, sizeof(debug_info))) ||
       !append_custom_section(&module, ".debug_line", line.bytes, line.size) ||
       !append_custom_section(&module, "reloc..debug_line", relocation, sizeof(relocation)))
     goto done;

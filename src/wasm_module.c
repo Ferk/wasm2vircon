@@ -1785,7 +1785,11 @@ static bool retain_debug_scope(WasmFunction *function, const WasmDwarfVariable *
       if (scopes == NULL)
         return false;
       function->debug_scopes = scopes;
-      scopes[index] = (WasmDebugScope){block->die_offset, *scope, depth + 1, block->body.start, block->body.end};
+      WasmCodeSpan *ranges = malloc(block->range_count * sizeof(*ranges));
+      if (ranges == NULL)
+        return false;
+      memcpy(ranges, block->ranges, block->range_count * sizeof(*ranges));
+      scopes[index] = (WasmDebugScope){block->die_offset, *scope, depth + 1, ranges, block->range_count};
       ++function->debug_scope_count;
     }
     *scope = index + 1;
@@ -2592,6 +2596,8 @@ void wasm_module_dispose(WasmModule *module) {
         free(f->debug_variables[i].ranges);
       }
       free(f->debug_variables);
+      for (size_t i = 0; i < f->debug_scope_count; ++i)
+        free(f->debug_scopes[i].ranges);
       free(f->debug_scopes);
       free_expression(f->body);
     }

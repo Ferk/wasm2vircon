@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "diagnostics.h"
+#include "wasm_offsets.h"
 
 /* Value types retained by the restricted Wasm frontend. */
 typedef enum WasmValueType {
@@ -196,7 +197,8 @@ typedef struct WasmDebugLocal {
 /* Lexical scope IDs are one-based. Zero is the function scope. */
 typedef struct WasmDebugScope {
   size_t die_offset, parent, depth;
-  uint32_t start, end;
+  WasmCodeSpan *ranges;
+  size_t range_count;
 } WasmDebugScope;
 
 /* Ranges belong to a source variable, which may occupy several Wasm slots. */

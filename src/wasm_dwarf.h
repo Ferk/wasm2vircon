@@ -14,11 +14,7 @@
 #include <stdint.h>
 
 #include "diagnostics.h"
-
-/* Half-open function body range relative to the code-section payload. */
-typedef struct WasmCodeSpan {
-  uint32_t start, end;
-} WasmCodeSpan;
+#include "wasm_offsets.h"
 
 bool wasm_read_code_spans(const unsigned char *bytes, size_t size, size_t *code_offset,
                           WasmCodeSpan **spans, size_t *span_count, Diagnostics *diagnostics);
@@ -62,7 +58,7 @@ typedef struct WasmDwarfInfo {
   size_t row_count;
   size_t code_offset;
   /* Borrow the original bytes until frontend decoding completes. */
-  WasmDwarfSection debug_info, debug_abbrev, debug_str, debug_loc;
+  WasmDwarfSection debug_info, debug_abbrev, debug_str, debug_loc, debug_ranges;
 } WasmDwarfInfo;
 
 typedef enum WasmDwarfScalarKind {
@@ -70,7 +66,8 @@ typedef enum WasmDwarfScalarKind {
 } WasmDwarfScalarKind;
 
 typedef struct WasmDwarfScope {
-  WasmCodeSpan body;
+  WasmCodeSpan *ranges;
+  size_t range_count;
   size_t die_offset;
 } WasmDwarfScope;
 

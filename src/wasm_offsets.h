@@ -3,6 +3,12 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+/* Half-open range relative to the Wasm code-section payload. */
+typedef struct WasmCodeSpan {
+  uint32_t start, end;
+} WasmCodeSpan;
 
 typedef struct WasmBodyCursor {
   const unsigned char *bytes;

@@ -623,6 +623,8 @@ bool wasm_dwarf_prepare_input(const char *contents, size_t size, char **filtered
           info->debug_str = payload;
         else if (strcmp(name, ".debug_loc") == 0)
           info->debug_loc = payload;
+        else if (strcmp(name, ".debug_ranges") == 0)
+          info->debug_ranges = payload;
         omit = is_dwarf_section_name(name);
         if (omit && !append_section_name(info, name, diagnostics)) {
           free(name);
@@ -728,6 +730,7 @@ enum {
   DW_TAG_base_type = 0x24, DW_TAG_function = 0x2e, DW_TAG_variable = 0x34,
   DW_AT_location = 0x02, DW_AT_name = 0x03, DW_AT_size = 0x0b, DW_AT_low_pc = 0x11,
   DW_AT_high_pc = 0x12, DW_AT_start_scope = 0x2c, DW_AT_encoding = 0x3e, DW_AT_type = 0x49,
+  DW_AT_ranges = 0x55,
   DW_FORM_addr = 0x01, DW_FORM_data2 = 0x05, DW_FORM_data4 = 0x06, DW_FORM_data8 = 0x07,
   DW_FORM_string = 0x08, DW_FORM_data1 = 0x0b, DW_FORM_flag = 0x0c, DW_FORM_sdata = 0x0d,
   DW_FORM_strp = 0x0e, DW_FORM_udata = 0x0f, DW_FORM_ref4 = 0x13, DW_FORM_sec_offset = 0x17,
@@ -748,6 +751,8 @@ typedef struct DwarfVariableDie {
   WasmDwarfSection location;
   uint32_t loc_offset;
   bool has_loc_offset, has_start_scope;
+  uint32_t ranges_offset;
+  bool has_ranges_offset;
 } DwarfVariableDie;
 
 static const char *dwarf_section_string(WasmDwarfSection section, size_t offset) {
@@ -854,6 +859,10 @@ static bool read_variable_die(Reader *data, Reader abbrev, WasmDwarfSection stri
         die->type = v.number;
         break;
       case DW_AT_start_scope: die->has_start_scope = true; break;
+      case DW_AT_ranges:
+        die->has_ranges_offset = form == DW_FORM_sec_offset;
+        die->ranges_offset = v.number;
+        break;
       case DW_AT_encoding: die->encoding = v.number; break;
       case DW_AT_size: die->size = v.number; break;
       case DW_AT_location:
@@ -880,10 +889,8 @@ static bool visit_variable_location(WasmDwarfSection location, const WasmDwarfVa
   return visit(context, variable, range, local);
 }
 
-/* Read one DWARF v4 list entry. Base selection records affect following
- * entries only. Validate the entire list before publishing any ranges. */
-static bool read_location_range(Reader *list, WasmCodeSpan body, uint32_t *base,
-                                WasmCodeSpan *range, WasmDwarfSection *location) {
+/* PC pairs have the same encoding in DWARF v4 range and location lists. */
+static bool read_pc_range(Reader *list, WasmCodeSpan body, uint32_t *base, WasmCodeSpan *range) {
   uint32_t low, high;
   do {
     if (!read_u32(list, &low) || !read_u32(list, &high))
@@ -896,13 +903,45 @@ static bool read_location_range(Reader *list, WasmCodeSpan body, uint32_t *base,
     return true;
   }
   uint64_t start = (uint64_t)*base + low, end = (uint64_t)*base + high;
-  uint16_t size;
-  if (start < body.start || end > body.end || start < range->end || end < start ||
-      !read_u16(list, &size) || size > list->size - list->offset)
+  if (start < body.start || end > body.end || end < start)
     return false;
   *range = (WasmCodeSpan){(uint32_t)start, (uint32_t)end};
+  return true;
+}
+
+static bool read_location_range(Reader *list, WasmCodeSpan body, uint32_t *base,
+                                WasmCodeSpan *range, WasmDwarfSection *location) {
+  uint32_t previous_end = range->end;
+  if (!read_pc_range(list, body, base, range))
+    return false;
+  if (range->end == 0)
+    return true;
+  uint16_t size;
+  if (range->start < previous_end || !read_u16(list, &size) || size > list->size - list->offset)
+    return false;
   *location = (WasmDwarfSection){list->bytes + list->offset, size};
   list->offset += size;
+  return true;
+}
+
+static bool visit_location_in_scope(WasmDwarfSection location, WasmDwarfVariable *variable,
+                                    WasmCodeSpan range, const WasmCodeSpan *scopes, size_t count,
+                                    size_t *next, WasmDwarfVariableVisitor visit, void *context) {
+  /* LLVM can keep a location beyond its enclosing lexical block. */
+  while (*next < count && scopes[*next].start < range.end) {
+    WasmCodeSpan scope = scopes[*next];
+    WasmCodeSpan clipped = {range.start > scope.start ? range.start : scope.start,
+                            range.end < scope.end ? range.end : scope.end};
+    if (clipped.start < clipped.end) {
+      if (variable->visible_from == 0)
+        variable->visible_from = clipped.start;
+      if (!visit_variable_location(location, variable, clipped, visit, context))
+        return false;
+    }
+    if (scope.end > range.end)
+      break;
+    ++*next;
+  }
   return true;
 }
 
@@ -910,11 +949,11 @@ static bool visit_variable_locations(WasmDwarfSection locations, const DwarfVari
                                      uint32_t base, WasmDwarfVariable *variable,
                                      WasmDwarfVariableVisitor visit, void *context) {
   WasmCodeSpan body = variable->body;
-  WasmCodeSpan scope = variable->scope_count == 0 ? body : variable->scopes[variable->scope_count - 1].body;
-  if (!die->has_loc_offset) {
-    variable->visible_from = scope.start;
-    return visit_variable_location(die->location, variable, scope, visit, context);
-  }
+  const WasmDwarfScope *scope = variable->scope_count == 0 ? NULL : &variable->scopes[variable->scope_count - 1];
+  const WasmCodeSpan *spans = scope != NULL ? scope->ranges : &body;
+  size_t span_count = scope != NULL ? scope->range_count : 1, next = 0;
+  if (!die->has_loc_offset)
+    return visit_location_in_scope(die->location, variable, body, spans, span_count, &next, visit, context);
   if (die->loc_offset >= locations.size)
     return true;
   Reader list = {locations.bytes, locations.size, die->loc_offset};
@@ -927,17 +966,9 @@ static bool visit_variable_locations(WasmDwarfSection locations, const DwarfVari
       return true;
   } while (range.end != 0);
 
-  /* LLVM can keep a location beyond its enclosing lexical block. */
-  while (read_location_range(&list, body, &base, &range, &location) && range.end != 0) {
-    WasmCodeSpan clipped = {range.start > scope.start ? range.start : scope.start,
-                            range.end < scope.end ? range.end : scope.end};
-    if (clipped.start >= clipped.end)
-      continue;
-    if (variable->visible_from == 0)
-      variable->visible_from = clipped.start;
-    if (!visit_variable_location(location, variable, clipped, visit, context))
+  while (read_location_range(&list, body, &base, &range, &location) && range.end != 0)
+    if (!visit_location_in_scope(location, variable, range, spans, span_count, &next, visit, context))
       return false;
-  }
   return true;
 }
 
@@ -946,6 +977,77 @@ static WasmCodeSpan die_code_span(const DwarfVariableDie *die) {
   if (die->has_low && die->has_high && end > die->low && end <= UINT32_MAX)
     return (WasmCodeSpan){die->low, (uint32_t)end};
   return (WasmCodeSpan){0};
+}
+
+static int compare_range_starts(const void *left, const void *right) {
+  const WasmCodeSpan *a = left, *b = right;
+  return (a->start > b->start) - (a->start < b->start);
+}
+
+/* Read and normalize a block's ranges before making it available to its DIEs.
+ * An empty result means the block cannot be described. */
+static bool read_scope_ranges(WasmDwarfSection section, const DwarfVariableDie *die, uint32_t base,
+                              WasmCodeSpan body, WasmDwarfScope *scope) {
+  if (!die->has_ranges_offset) {
+    WasmCodeSpan span = die_code_span(die);
+    if (span.end == 0 || span.start < body.start || span.end > body.end)
+      return true;
+    scope->ranges = malloc(sizeof(*scope->ranges));
+    if (scope->ranges == NULL)
+      return false;
+    scope->ranges[scope->range_count++] = span;
+    return true;
+  }
+  if (die->ranges_offset >= section.size)
+    return true;
+  Reader list = {section.bytes, section.size, die->ranges_offset};
+  size_t capacity = 0;
+  WasmCodeSpan span;
+  while (read_pc_range(&list, body, &base, &span)) {
+    if (span.end == 0) {
+      if (scope->range_count == 0)
+        break;
+      qsort(scope->ranges, scope->range_count, sizeof(*scope->ranges), compare_range_starts);
+      size_t count = 1;
+      for (size_t i = 1; i < scope->range_count; ++i) {
+        WasmCodeSpan *previous = &scope->ranges[count - 1];
+        WasmCodeSpan next = scope->ranges[i];
+        if (next.start > previous->end)
+          scope->ranges[count++] = next;
+        else if (next.end > previous->end)
+          previous->end = next.end;
+      }
+      scope->range_count = count;
+      return true;
+    }
+    if (span.start == span.end)
+      continue;
+    if (scope->range_count == capacity) {
+      size_t next = capacity == 0 ? 4 : capacity * 2;
+      WasmCodeSpan *grown = next > capacity && next <= SIZE_MAX / sizeof(*grown)
+                               ? realloc(scope->ranges, next * sizeof(*grown)) : NULL;
+      if (grown == NULL)
+        return false;
+      scope->ranges = grown;
+      capacity = next;
+    }
+    scope->ranges[scope->range_count++] = span;
+  }
+  scope->range_count = 0;
+  return true;
+}
+
+static bool scope_in_parent(const WasmDwarfScope *scope, const WasmDwarfScope *parent) {
+  size_t next = 0;
+  for (size_t i = 0; i < scope->range_count; ++i) {
+    WasmCodeSpan span = scope->ranges[i];
+    while (next < parent->range_count && parent->ranges[next].end <= span.start)
+      ++next;
+    if (next == parent->range_count || span.start < parent->ranges[next].start ||
+        span.end > parent->ranges[next].end)
+      return false;
+  }
+  return true;
 }
 
 static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t unit_start,
@@ -967,7 +1069,7 @@ static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t u
         break;
       --depth;
       if (scope_count != 0 && depth == function_depth + scope_count)
-        --scope_count;
+        free(scopes[--scope_count].ranges);
       if (depth == function_depth)
         function_depth = SIZE_MAX;
       continue;
@@ -984,21 +1086,28 @@ static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t u
     }
     bool in_scope = function_depth != SIZE_MAX && depth == function_depth + 1 + scope_count;
     if (in_scope && die.tag == DW_TAG_lexical_block && die.children) {
-      WasmCodeSpan span = die_code_span(&die);
-      WasmCodeSpan parent = scope_count == 0 ? body : scopes[scope_count - 1].body;
-      if (span.end != 0 && span.start >= parent.start && span.end <= parent.end) {
+      WasmDwarfScope block = {.die_offset = die_offset};
+      if (!read_scope_ranges(info->debug_ranges, &die, base, body, &block)) {
+        free(block.ranges);
+        success = false;
+        break;
+      }
+      if (block.range_count == 0 || (scope_count != 0 && !scope_in_parent(&block, &scopes[scope_count - 1]))) {
+        free(block.ranges);
+      } else {
         if (scope_count == capacity) {
           size_t next = capacity == 0 ? 8 : capacity * 2;
           WasmDwarfScope *grown = next > capacity && next <= SIZE_MAX / sizeof(*grown)
                                      ? realloc(scopes, next * sizeof(*grown)) : NULL;
           if (grown == NULL) {
+            free(block.ranges);
             success = false;
             break;
           }
           scopes = grown;
           capacity = next;
         }
-        scopes[scope_count++] = (WasmDwarfScope){span, die_offset};
+        scopes[scope_count++] = block;
       }
     }
     bool is_parameter = die.tag == DW_TAG_parameter && scope_count == 0;
@@ -1026,6 +1135,8 @@ static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t u
     if (die.children)
       ++depth;
   }
+  while (scope_count != 0)
+    free(scopes[--scope_count].ranges);
   free(scopes);
   return success;
 }
