@@ -98,7 +98,10 @@ BP-relative location for locals that stay in the frame. Call-clobber analysis
 and spill compaction can be enabled in this mode. DWARF lexical and
 location-list records still require the baseline backend.
 
-Split i64 values and values stored on the Wasm linear-memory stack still
+Named `i64` values and direct DWARF 64-bit integer locations are shown as
+two unsigned words, `lo` and `hi`, when both words are adjacent in the
+frame. Use `print NAME.lo` or `print NAME.hi` to inspect either word.
+Register-allocated pairs and values on the Wasm linear-memory stack still
 need additional location support. Clang commonly uses the linear-memory
 stack for source variables at `-O0`.
 

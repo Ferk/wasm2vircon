@@ -162,6 +162,16 @@ static bool emit_debug_home(FILE *file, DebugEmission *debug, const WasmFunction
                             const char *name, WasmValueType type, bool is_unsigned, int64_t local, int reg) {
   if (!open_frame_scope(file, debug))
     return false;
+  if (type == WASM_VALUE_I64) {
+    if (local == DEBUG_UNAVAILABLE)
+      return fprintf(file, ";@var %s loc=- optimized-out\n", name) >= 0;
+    /* A parameter's high word is above its low word. Local pairs grow
+     * downward, so their aggregate starts at the high word instead. */
+    int low = vircon_frame_slot(function, (uint32_t)local);
+    bool parameter = (uint64_t)local < function->param_count;
+    return fprintf(file, ";@var %s loc=BP%+d type=struct:i64:2{lo:uint@%d;hi:uint@%d}\n",
+                   name, parameter ? low : low - 1, parameter ? 0 : 1, parameter ? 1 : 0) >= 0;
+  }
   const char *type_name = type == WASM_VALUE_F32 ? "float" : is_unsigned ? "uint" : "int";
   if (local == DEBUG_UNAVAILABLE)
     return fprintf(file, ";@var %s loc=- type=%s optimized-out\n", name, type_name) >= 0;
@@ -186,13 +196,17 @@ static bool emit_debug_variables(FILE *file, DebugEmission *debug, const WasmFun
   for (size_t i = 0; i < count; ++i) {
     const WasmDebugLocal *local = &function->debug_locals[i];
     WasmValueType type = i < function->param_count ? function->params[i] : function->locals[i - function->param_count];
-    if (local->name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32) ||
+    if (local->name == NULL || (type != WASM_VALUE_I32 && type != WASM_VALUE_F32 && type != WASM_VALUE_I64) ||
         count_scope_variables(function, 0, local->name) == 1)
       continue;
     const VirconIrDebugHome *home = node != NULL && i >= function->param_count && node->debug_home_count != 0
         ? debug_home_for_slot(node, vircon_frame_slot(function, (uint32_t)i)) : NULL;
     if (changes_only && home == NULL)
       continue;
+    if (type == WASM_VALUE_I64 && i >= function->param_count && node != NULL &&
+        (changes_only || home != NULL ||
+         debug_home_for_slot(node, vircon_frame_slot(function, (uint32_t)i) - 1) != NULL))
+      continue; /* A pair can be read as an aggregate only with both words in the frame. */
     bool ambiguous = false;
     for (size_t other = 0; other < count; ++other)
       if (other != i && function->debug_locals[other].name != NULL &&

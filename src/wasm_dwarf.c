@@ -1116,11 +1116,12 @@ static bool visit_variable_unit(const WasmDwarfInfo *info, Reader unit, size_t u
         die.type >= first_die - unit_start && die.type < unit.size - unit_start) {
       Reader type = {unit.bytes, unit.size, unit_start + die.type};
       DwarfVariableDie scalar = {0};
-      if (read_variable_die(&type, abbrev, info->debug_str, &scalar) &&
-          scalar.tag == DW_TAG_base_type && scalar.size == 4 &&
-          (scalar.encoding == DW_ATE_signed || scalar.encoding == DW_ATE_unsigned ||
-           scalar.encoding == DW_ATE_float)) {
-        WasmDwarfScalarKind kind = scalar.encoding == DW_ATE_float ? WASM_DWARF_FLOAT :
+      if (read_variable_die(&type, abbrev, info->debug_str, &scalar) && scalar.tag == DW_TAG_base_type &&
+          ((scalar.size == 4 && scalar.encoding == DW_ATE_float) ||
+           ((scalar.size == 4 || scalar.size == 8) &&
+            (scalar.encoding == DW_ATE_signed || scalar.encoding == DW_ATE_unsigned)))) {
+        WasmDwarfScalarKind kind = scalar.size == 8 ? WASM_DWARF_I64 :
+                                   scalar.encoding == DW_ATE_float ? WASM_DWARF_FLOAT :
                                    scalar.encoding == DW_ATE_unsigned ? WASM_DWARF_UNSIGNED : WASM_DWARF_SIGNED;
         WasmDwarfVariable variable = {
             .body = body, .die_offset = die_offset, .name = die.name, .kind = kind,

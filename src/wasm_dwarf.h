@@ -62,7 +62,7 @@ typedef struct WasmDwarfInfo {
 } WasmDwarfInfo;
 
 typedef enum WasmDwarfScalarKind {
-  WASM_DWARF_SIGNED, WASM_DWARF_UNSIGNED, WASM_DWARF_FLOAT
+  WASM_DWARF_SIGNED, WASM_DWARF_UNSIGNED, WASM_DWARF_FLOAT, WASM_DWARF_I64
 } WasmDwarfScalarKind;
 
 typedef struct WasmDwarfScope {

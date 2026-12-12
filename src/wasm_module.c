@@ -1853,7 +1853,8 @@ static bool bind_dwarf_variable(void *opaque, const WasmDwarfVariable *source, W
       return true;
     bool incoming = local < function->param_count;
     WasmValueType type = incoming ? function->params[local] : function->locals[local - function->param_count];
-    WasmValueType expected = source->kind == WASM_DWARF_FLOAT ? WASM_VALUE_F32 : WASM_VALUE_I32;
+    WasmValueType expected = source->kind == WASM_DWARF_I64 ? WASM_VALUE_I64 :
+                             source->kind == WASM_DWARF_FLOAT ? WASM_VALUE_F32 : WASM_VALUE_I32;
     if (type != expected)
       return true;
     WasmFunction *out = &context->module->functions[function->index];
