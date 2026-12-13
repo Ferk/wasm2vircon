@@ -189,13 +189,17 @@ static and exclude labels and data. Assembly size is measured in text file
 bytes. Stage timings measure host CPU time in milliseconds.
 
 Use `-O0` to skip the optional backend passes, `-O1` for local
-simplification, or `-O2` for the default pipeline. These levels control the
-passes listed by `--list-passes`. Input normalization and instruction
+simplification, `-O2` for the default pipeline, or `-Os` for smaller programs
+and stack frames. `-Os` adds frame trimming, call-clobber analysis, constant
+propagation, dead register write removal, and spill compaction to the
+`-O2` passes. Use `--list-passes` to see which passes are enabled.
+Input normalization and instruction
 selection have their own rules, and validation and trap semantics apply at
 every level. Use `--input-optimization` to select the Binaryen profile.
 
 ```sh
 wasm2vircon --list-passes -O1
+wasm2vircon game.wasm -Os --stats
 wasm2vircon game.wasm -O2 -fno-loop-versioning --stats
 ```
 
@@ -203,7 +207,7 @@ An explicit `-fPASS` or `-fno-PASS` takes precedence over the preset
 regardless of order. When a switch is repeated for the same pass, the last
 setting wins. The last `-O` flag selects the preset.
 
-These opt-in backend switches can be used to compare output:
+You can enable the size passes individually to compare output:
 
 ```sh
 wasm2vircon game.wasm -O2 -fconstant-propagation -fdead-register-writes --stats
@@ -218,8 +222,8 @@ The statistics report transformations from both passes.
 actually uses. It retains the frame pointer for incoming arguments and
 debugger backtraces. `-fcall-clobbers` gives scalar allocation register
 usage from proven direct callees, including transitive calls. Use it with
-`-O2` or `-fscalar-allocation`. Recursive edges and unresolved callees use
-the conservative calling convention.
+`-O2`, `-Os`, or `-fscalar-allocation`. Recursive edges and unresolved callees
+use the conservative calling convention.
 
 `-fspill-compaction` packs surviving temporary slots after register
 allocation and cleanup. It preserves local offsets, outgoing arguments,

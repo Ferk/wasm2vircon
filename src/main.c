@@ -45,17 +45,18 @@ enum { PASS_EXPLICIT_ONLY = -1 };
 static const struct {
   const char *name;
   int minimum_level;
+  bool enabled_for_size;
 } optimization_passes[PASS_COUNT] = {
-  [PASS_LOOP_VERSIONING] = {"loop-versioning", 2},
-  [PASS_LOCAL_SIMPLIFICATION] = {"local-simplification", 1},
-  [PASS_MEMORY_FORWARDING] = {"memory-forwarding", 2},
-  [PASS_DEAD_FRAME_STORES] = {"dead-frame-stores", 2},
-  [PASS_SCALAR_ALLOCATION] = {"scalar-allocation", 2},
-  [PASS_FRAME_TRIMMING] = {"frame-trimming", PASS_EXPLICIT_ONLY},
-  [PASS_CALL_CLOBBERS] = {"call-clobbers", PASS_EXPLICIT_ONLY},
-  [PASS_CONSTANT_PROPAGATION] = {"constant-propagation", PASS_EXPLICIT_ONLY},
-  [PASS_DEAD_REGISTER_WRITES] = {"dead-register-writes", PASS_EXPLICIT_ONLY},
-  [PASS_SPILL_COMPACTION] = {"spill-compaction", PASS_EXPLICIT_ONLY},
+  [PASS_LOOP_VERSIONING] = {"loop-versioning", 2, true},
+  [PASS_LOCAL_SIMPLIFICATION] = {"local-simplification", 1, true},
+  [PASS_MEMORY_FORWARDING] = {"memory-forwarding", 2, true},
+  [PASS_DEAD_FRAME_STORES] = {"dead-frame-stores", 2, true},
+  [PASS_SCALAR_ALLOCATION] = {"scalar-allocation", 2, true},
+  [PASS_FRAME_TRIMMING] = {"frame-trimming", PASS_EXPLICIT_ONLY, true},
+  [PASS_CALL_CLOBBERS] = {"call-clobbers", PASS_EXPLICIT_ONLY, true},
+  [PASS_CONSTANT_PROPAGATION] = {"constant-propagation", PASS_EXPLICIT_ONLY, true},
+  [PASS_DEAD_REGISTER_WRITES] = {"dead-register-writes", PASS_EXPLICIT_ONLY, true},
+  [PASS_SPILL_COMPACTION] = {"spill-compaction", PASS_EXPLICIT_ONLY, true},
 };
 
 typedef enum IrStage {
@@ -279,6 +280,7 @@ static void print_usage(FILE *stream) {
           "\n"
           "Optimization:\n"
           "  -O0, -O1, -O2              Select backend passes (default: -O2).\n"
+          "  -Os                        Optimize for smaller programs and frames.\n"
           "  -fPASS, -fno-PASS          Override a backend pass for any preset.\n"
           "      --list-passes          List backend passes and preset defaults.\n"
           "      --input-optimization PROFILE\n"
@@ -349,7 +351,7 @@ int main(int argc, char **argv) {
   bool dump_stage_given = false;
   IrInspection inspection = {.stage = IR_FINAL};
   DebugPrefixMaps maps = {0};
-  int optimization_level = 2;
+  char optimization_preset = '2';
   int pass_overrides[PASS_COUNT] = {0};
   bool passes[PASS_COUNT];
   StatsFormat stats_format = STATS_NONE;
@@ -500,8 +502,8 @@ int main(int argc, char **argv) {
       continue;
     }
     if (strcmp(argv[index], "-O0") == 0 || strcmp(argv[index], "-O1") == 0 ||
-        strcmp(argv[index], "-O2") == 0) {
-      optimization_level = argv[index][2] - '0';
+        strcmp(argv[index], "-O2") == 0 || strcmp(argv[index], "-Os") == 0) {
+      optimization_preset = argv[index][2];
       backend_options_given = true;
       continue;
     }
@@ -572,16 +574,18 @@ int main(int argc, char **argv) {
   }
   for (size_t pass = 0; pass < PASS_COUNT; ++pass) {
     int minimum = optimization_passes[pass].minimum_level;
-    passes[pass] = pass_overrides[pass] == 0
-        ? minimum != PASS_EXPLICIT_ONLY && optimization_level >= minimum
-        : pass_overrides[pass] > 0;
+    bool preset_enabled = optimization_preset == 's'
+        ? optimization_passes[pass].enabled_for_size
+        : minimum != PASS_EXPLICIT_ONLY && optimization_preset - '0' >= minimum;
+    passes[pass] = pass_overrides[pass] == 0 ? preset_enabled : pass_overrides[pass] > 0;
   }
   if (list_passes) {
     puts("Backend pass             Enabled from  Selected");
     for (size_t pass = 0; pass < PASS_COUNT; ++pass) {
       int minimum = optimization_passes[pass].minimum_level;
       if (minimum == PASS_EXPLICIT_ONLY)
-        printf("%-24s %-13s %s\n", optimization_passes[pass].name, "opt-in", passes[pass] ? "on" : "off");
+        printf("%-24s %-13s %s\n", optimization_passes[pass].name,
+               optimization_passes[pass].enabled_for_size ? "-Os" : "opt-in", passes[pass] ? "on" : "off");
       else
         printf("%-24s -O%d           %s\n", optimization_passes[pass].name, minimum, passes[pass] ? "on" : "off");
     }
@@ -688,7 +692,7 @@ int main(int argc, char **argv) {
   lowering_options.disable_loop_versioning = !passes[PASS_LOOP_VERSIONING];
   lowering_options.trim_frames = passes[PASS_FRAME_TRIMMING];
   if (verbose) {
-    diagnostics_note(&diagnostics, "backend passes: -O%d with the following settings", optimization_level);
+    diagnostics_note(&diagnostics, "backend passes: -O%c with the following settings", optimization_preset);
     for (size_t pass = 0; pass < PASS_COUNT; ++pass)
       diagnostics_note(&diagnostics, "  %s: %s", optimization_passes[pass].name, passes[pass] ? "on" : "off");
   }

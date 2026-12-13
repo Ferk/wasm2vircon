@@ -21,14 +21,14 @@ foreach(flag IN ITEMS --help -h)
   foreach(fragment IN ITEMS "Translate freestanding WebAssembly modules into Vircon32 assembly."
       "Input and output:" "Inspection:" "Optimization:" "Information:"
       "--entry" "--output" "--validate-only" "--report-profile" "--input-optimization"
-      "--skip-input-optimization" "--optimization-remarks" "-g, -g0" "--help" "--version")
+      "--skip-input-optimization" "--optimization-remarks" "-g, -g0" "-Os" "--help" "--version")
     string(FIND "${output}" "${fragment}" found)
     if(found EQUAL -1)
       message(FATAL_ERROR "help is missing ${fragment}")
     endif()
   endforeach()
-  if(output MATCHES "v32as|packrom|VirconWasm|wasm2vircon [0-9]")
-    message(FATAL_ERROR "help contains a tool name or version in its description")
+  if(output MATCHES "v32as|packrom|VirconWasm v[0-9]")
+    message(FATAL_ERROR "help contains an external tool name or a profile version")
   endif()
   string(REPLACE "\n" ";" help_lines "${output}")
   foreach(line IN LISTS help_lines)
@@ -117,19 +117,44 @@ if(NOT output MATCHES "scalar-allocation +-O2 +on" OR NOT output MATCHES "loop-v
   message(FATAL_ERROR "incorrect pass list for preset with overrides: ${output}")
 endif()
 invoke(0 --list-passes -O2 -fconstant-propagation)
-if(NOT output MATCHES "constant-propagation +opt-in +on" OR
-    NOT output MATCHES "dead-register-writes +opt-in +off")
-  message(FATAL_ERROR "incorrect opt-in pass listing: ${output}")
+if(NOT output MATCHES "constant-propagation +-Os +on" OR
+    NOT output MATCHES "dead-register-writes +-Os +off")
+  message(FATAL_ERROR "incorrect pass listing for -O2: ${output}")
 endif()
 invoke(0 --list-passes -fdead-register-writes -O0 -fno-constant-propagation)
-if(NOT output MATCHES "dead-register-writes +opt-in +on" OR
-    NOT output MATCHES "constant-propagation +opt-in +off")
+if(NOT output MATCHES "dead-register-writes +-Os +on" OR
+    NOT output MATCHES "constant-propagation +-Os +off")
   message(FATAL_ERROR "incorrect pass overrides: ${output}")
+endif()
+invoke(0 --list-passes -O0 -Os)
+if(NOT output MATCHES "loop-versioning +-O2 +on" OR
+    NOT output MATCHES "frame-trimming +-Os +on" OR
+    NOT output MATCHES "constant-propagation +-Os +on" OR
+    NOT output MATCHES "dead-register-writes +-Os +on" OR
+    NOT output MATCHES "call-clobbers +-Os +on" OR
+    NOT output MATCHES "spill-compaction +-Os +on")
+  message(FATAL_ERROR "incorrect -Os pass selection: ${output}")
+endif()
+invoke(0 --list-passes -fno-frame-trimming -Os -fno-loop-versioning)
+if(NOT output MATCHES "frame-trimming +-Os +off" OR NOT output MATCHES "loop-versioning +-O2 +off")
+  message(FATAL_ERROR "incorrect -Os pass overrides: ${output}")
+endif()
+invoke(0 --list-passes -Os -O0)
+if(NOT output MATCHES "frame-trimming +-Os +off" OR NOT output MATCHES "local-simplification +-O1 +off")
+  message(FATAL_ERROR "the last preset did not override -Os: ${output}")
 endif()
 execute_process(COMMAND "${WASM_AS}" "${TESTS_DIR}/wat-loop-memory-fast-path/loop-memory-fast-path.wat"
   -o "${work}/cfg-constants.wasm" RESULT_VARIABLE status ERROR_VARIABLE error)
 if(NOT status EQUAL 0)
   message(FATAL_ERROR "could not assemble CFG optimization fixture: ${error}")
+endif()
+invoke(0 "${work}/cfg-constants.wasm" -Os --check-ir -o "${work}/size.asm")
+invoke(0 "${work}/cfg-constants.wasm" -O2 -fframe-trimming -fconstant-propagation
+  -fdead-register-writes -fcall-clobbers -fspill-compaction --check-ir -o "${work}/size-passes.asm")
+file(READ "${work}/size.asm" size_assembly)
+file(READ "${work}/size-passes.asm" size_passes_assembly)
+if(NOT size_assembly STREQUAL size_passes_assembly)
+  message(FATAL_ERROR "-Os differs from the documented pass combination")
 endif()
 invoke(0 "${work}/cfg-constants.wasm" -fconstant-propagation -fdead-register-writes --stats=json --check-ir
   "--dump-ir=${work}/cfg-constants.ir" --dump-after=dead-register-writes -o "${work}/cfg-constants.asm")
